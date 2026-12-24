@@ -1,0 +1,7 @@
+{
+  "Ночь":     {"bg": "#121214", "surface": "#1B1B1F", "raised": "#27272D", "text": "#F4F1EA", "muted": "#94929A", "accent": "#FFD93B"},
+  "Винил":    {"bg": "#1D1113", "surface": "#29181B", "raised": "#3A2327", "text": "#F8ECE6", "muted": "#B0938F", "accent": "#FF7A59"},
+  "Лес":      {"bg": "#0F1814", "surface": "#17231D", "raised": "#22342B", "text": "#EAF3EC", "muted": "#8BA596", "accent": "#7FE0A0"},
+  "Глубина":  {"bg": "#0E1526", "surface": "#161F35", "raised": "#212D49", "text": "#EAF0FB", "muted": "#8D9BB8", "accent": "#6FB6FF"},
+  "День":     {"bg": "#F3F4F6", "surface": "#FFFFFF", "raised": "#E5E7EC", "text": "#1B1C20", "muted": "#696D78", "accent": "#C2410C"}
+}
