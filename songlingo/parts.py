@@ -8,7 +8,7 @@ from PySide6.QtWidgets import (
     QStyledItemDelegate, QToolButton, QVBoxLayout, QWidget,
 )
 
-from . import style, text
+from . import online, style, text
 from .core import Core, Song
 from .style import P
 
@@ -350,7 +350,7 @@ class WordCard(Card):
         self.core.lookup(
             word, song, index,
             lambda card: request == self._request and self._fill(card),
-            lambda _e: request == self._request and self.main.setText("Перевод не загрузился. Проверь интернет."))
+            lambda e: request == self._request and self.main.setText(online.trouble(e)))
 
     def _fill(self, card: dict) -> None:
         self._card = card
@@ -491,7 +491,7 @@ class SongWords(QWidget):
             self.chips[name].setChecked(name == mode)
             self.chips[name].setVisible(ready)
         rows = [(w, song.words_ru.get(w, "…"), w in known) for w in words[mode]]
-        waiting = bool(ready and song.waiting and not song.words_ru)
+        waiting = bool(ready and song.waiting and (song.heard or not song.words_ru))
         self.empty.setVisible(not rows or waiting)
         self.empty.setText("Переводчик просит подождать. Слова переведутся сами, а любое можно нажать уже сейчас."
                            if waiting else {"useful": "Сложных слов здесь нет. Загляни во «Все».",
@@ -522,7 +522,7 @@ class SongWords(QWidget):
         rect = self.list.visualItemRect(item)
         if self.list.mapFromGlobal(QCursor.pos()).x() > rect.right() - 40 and not saved:
             self.core.lookup(word, song, index, lambda card: self.core.add_word(card, song, index),
-                             lambda _e: self.core.notify.emit("Слово не добавилось", "Проверь интернет и нажми ещё раз."))
+                             lambda e: self.core.notify.emit("Слово не добавилось", online.trouble(e)))
         else:
             self.card.open(word, self.list.viewport().mapToGlobal(rect.bottomLeft()), song, index)
 

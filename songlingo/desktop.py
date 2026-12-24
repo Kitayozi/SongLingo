@@ -11,7 +11,6 @@ from PySide6.QtWidgets import QHBoxLayout, QLabel, QMenu, QSystemTrayIcon, QVBox
 
 from . import style
 from .core import Core, Song
-from .online import MIX_SECONDS
 from .parts import Card, ElideLabel, FlowWords, IconButton, SongWords, WordCard, button, label
 from .style import P
 
@@ -23,8 +22,10 @@ STATE_TEXT = {
 
 
 def state_text(song: Song) -> str:
-    if song.state == "missing" and song.browser and song.duration > MIX_SECONDS:
-        return "Это длинный сборник, а не одна песня. Впиши в окне SongLingo, что сейчас звучит."
+    if song.stage:
+        return song.stage
+    if song.state == "missing" and song.mix:
+        return "Песню узнать не удалось. Открой SongLingo: можно вписать название или записывать слова на слух."
     return STATE_TEXT[song.state]
 
 
@@ -181,7 +182,8 @@ class DesktopWidget(Card):
         elif not song.english:
             self._text("", "Песня не на английском. Текст можно открыть в окне SongLingo.")
         elif not song.times:
-            self._text("", "Текст есть, но без привязки ко времени. Открой его в окне SongLingo.")
+            self._text("", "Жду, когда услышу знакомую строку…" if song.guide and core.finder.words_on() else
+                       "Текст есть, но без привязки ко времени. Открой его в окне SongLingo.")
         else:
             self._on_line(core.line)
 
@@ -440,6 +442,7 @@ class Tray(QSystemTrayIcon):
         self.activated.connect(self._activated)
         core.songChanged.connect(self._tip)
         core.notify.connect(lambda title, body: self.showMessage(title, body, self.icon(), 6000))
+        self.messageClicked.connect(lambda: open_page("now"))
 
     def _activated(self, reason) -> None:
         if reason == QSystemTrayIcon.Trigger:

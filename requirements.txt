@@ -1,5 +1,9 @@
 PySide6-Essentials>=6.7
 requests>=2.31
+numpy>=2
+PyAudioWPatch>=0.2.12
+shazamio-core>=2.0
+pywhispercpp>=1.5
 winrt-runtime>=3
 winrt-Windows.Media.Control>=3
 winrt-Windows.Foundation>=3

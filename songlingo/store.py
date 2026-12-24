@@ -34,6 +34,7 @@ DEFAULTS = {
     "widget": False, "widget_mode": "top", "widget_pos": None, "widget_compact": False,
     "widget_key": [3, 0x4C], "widget_hint": False, "tray_hint": False,  # Ctrl+Alt+L
     "view": "text", "words_view": "useful",
+    "by_sound": True, "by_words": False,  # узнавать песни по отпечатку; записывать слова на слух
     "any_player": True, "pause_on_word": True, "autostart": False,
 }
 

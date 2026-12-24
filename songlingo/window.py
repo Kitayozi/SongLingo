@@ -12,14 +12,14 @@ from PySide6.QtCore import QEasingCurve, QPropertyAnimation, QRectF, QSize, Qt, 
 from PySide6.QtGui import QColor, QCursor, QIcon, QPainter, QPen
 from PySide6.QtWidgets import (
     QAbstractButton, QButtonGroup, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget,
-    QListWidgetItem, QPushButton, QScrollArea, QSlider, QStackedWidget, QStyle, QStyledItemDelegate, QVBoxLayout,
+    QListWidgetItem, QMenu, QPushButton, QScrollArea, QSlider, QStackedWidget, QStyle, QStyledItemDelegate, QVBoxLayout,
     QWidget,
 )
 
 from . import style, text
 from .core import Core, Song
 from .desktop import Hotkey, PlayerButtons, key_name, restyle, state_text
-from .online import MIX_SECONDS
+from .ear import MODEL_MB
 from .parts import (
     ElideLabel, FlowWords, IconButton, SongWords, Toggle, WordCard, button, card_html, label,
 )
@@ -82,7 +82,7 @@ class LineRow(QWidget):
     def enterEvent(self, _event) -> None:
         page = self.page
         timed = page.live() and bool(page.song.times)
-        self.sync.setVisible(timed)
+        self.sync.setVisible(page.live() and bool(page.song.times or page.song.guide) and not page.song.heard)
         self.repeat.setVisible(timed and page.core.playback.can_seek)
         self.tools.adjustSize()
         self.tools.move(self.width() - self.tools.width() - 10, 4)
@@ -213,7 +213,11 @@ class LyricsPage(Page):
             b.setToolTip(tip)
             bar.addWidget(b)
             self.views[view] = b
-        bar.addWidget(button("Не та песня?", self._ask, chip=True))
+        self.wrong = button("Не та песня?", self._ask, chip=True)
+        bar.addWidget(self.wrong)
+        self.playlist = button("", self._playlist, chip=True)
+        self.playlist.setToolTip("Все песни этого ролика")
+        bar.addWidget(self.playlist)
         bar.addStretch()
         self.sync = QWidget()
         sync = QHBoxLayout(self.sync)
@@ -224,6 +228,15 @@ class LyricsPage(Page):
         sync.addWidget(button("+0,5 с", lambda: core.shift(0.5), chip=True))
         bar.addWidget(self.sync)
         self.asking = False  # человек сам ищет песню
+
+        self.hint = QWidget()
+        hint = QHBoxLayout(self.hint)
+        hint.setContentsMargins(0, 0, 0, 0)
+        hint.setSpacing(10)
+        self.note = label("", 13, muted=True, wrap=True)
+        self.note_listen = button("", core.finder.allow_words, chip=True)
+        hint.addWidget(self.note, 1)
+        hint.addWidget(self.note_listen)
 
         self.list = QWidget()
         self.rows_box = QVBoxLayout(self.list)
@@ -252,6 +265,7 @@ class LyricsPage(Page):
         finder.addWidget(self.query, 1)
         finder.addWidget(self.find)
         finder.addWidget(self.cancel)
+        self.listen = button("", core.finder.allow_words)
         self.action = button("", self._action, primary=True)
         empty = QWidget()
         empty_box = QVBoxLayout(empty)
@@ -259,6 +273,7 @@ class LyricsPage(Page):
         empty_box.setSpacing(16)
         empty_box.addWidget(self.message)
         empty_box.addWidget(self.finder)
+        empty_box.addWidget(self.listen, 0, Qt.AlignLeft)
         empty_box.addWidget(self.action, 0, Qt.AlignLeft)
         empty_box.addStretch()
         self.stack = QStackedWidget()
@@ -283,10 +298,12 @@ class LyricsPage(Page):
         box.setSpacing(14)
         box.addLayout(top)
         box.addWidget(self.bar)
+        box.addWidget(self.hint)
         box.addLayout(middle, 1)
 
         core.lineChanged.connect(self._on_line)
         core.playbackChanged.connect(self.buttons.refresh)
+        core.modelChanged.connect(self._model)
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
@@ -320,25 +337,34 @@ class LyricsPage(Page):
         self.artist.set_text(song.artist if song else "Включи песню в Яндекс Музыке, на YouTube или в другом плеере")
         ready = bool(song and song.state == "ready")
         fav = bool(song and core.store.is_fav_song(song.key))
-        self.star.setVisible(ready)
+        self.star.setVisible(ready and not song.heard)
         self.star.set_icon("star-on" if fav else "star", "accent" if fav else "text")
         self.star.setToolTip("Убрать из любимых" if fav else "В любимые песни")
-        self.bar.setVisible(ready and not self.asking)
+        tracks = core.finder.tracks if self.live() else []
+        self.bar.setVisible((ready or bool(tracks)) and not self.asking)
+        for b in (*self.views.values(), self.wrong):
+            b.setVisible(ready)
+        self.playlist.setVisible(bool(tracks))
+        self.playlist.setText(f"Песня {core.finder.item + 1} из {len(tracks)}")
         view = core.store.get("view")
         for name, chip in self.views.items():
             chip.setChecked(name == view)
         self.back.setVisible(not self.live())
         self.words.show_song(song)
         self.side.setVisible(ready and song.english and not self.asking)
-        self.sync.setVisible(bool(self.live() and song and song.times))
+        self.sync.setVisible(bool(self.live() and song and song.times and not song.heard))
+        self._notes(song if ready and self.live() and not self.asking else None)
 
         if self.asking or not ready:
             self.stack.setCurrentIndex(1)
             state = song.state if song else ""
             if self.asking:
                 self.message.setText("Какая песня звучит на самом деле?")
-            elif state == "missing" and song.browser and song.duration > MIX_SECONDS:
-                self.message.setText("Это длинный сборник, а не одна песня. Впиши, что сейчас звучит, и появится текст.")
+            elif song and song.stage:
+                self.message.setText(song.stage)
+            elif state == "missing" and song.mix:
+                self.message.setText("Песню узнать не удалось. Впиши, что сейчас звучит, или пусть программа "
+                                     "сама записывает слова на слух.")
             elif state == "missing":
                 self.message.setText("Текста этой песни в базе нет. Проверь название или впиши его сам.")
             else:
@@ -346,6 +372,8 @@ class LyricsPage(Page):
                                      "Текст появится здесь сам, как только заиграет песня.")
             self.finder.setVisible(self.asking or state == "missing")
             self.cancel.setVisible(self.asking)
+            self.listen.setVisible(self.live() and state == "missing" and not self.asking and not core.finder.words_on())
+            self._model()
             self.action.setVisible(not self.asking and state in ("", "error"))
             self.action.setText("Попробовать ещё раз" if state == "error" else f"Открыть {core.player_name}")
             return
@@ -354,6 +382,38 @@ class LyricsPage(Page):
         if view == "focus":
             synced = self.live() and song.times
             self.focus.show_line(core.line if synced else max(0, self.focus.index))
+
+    def _notes(self, song: Song | None) -> None:
+        """Пояснение над текстом: откуда он и как подогнать его под музыку."""
+        said = ""
+        if song and song.heard:
+            said = "Записано на слух: возможны ошибки, строки появляются через несколько секунд."
+        elif song and song.guide:
+            said = song.note or "Неизвестно, когда песня началась."
+            if not song.times:
+                said += (" Слушаю, чтобы найти нужную строку." if self.core.finder.words_on() else
+                         " Наведи на строку, которая звучит, и нажми на прицел.")
+        self.hint.setVisible(bool(said))
+        self.note.setText(said.strip())
+        self.note_listen.setVisible(bool(song and song.guide and not song.times and not self.core.finder.words_on()))
+        self._model()
+
+    def _model(self) -> None:
+        name = self.core.finder.words_label()
+        for b in (self.listen, self.note_listen):
+            b.setText(name)
+            b.setEnabled(self.core.finder.loading is None)
+
+    def _playlist(self) -> None:
+        finder, menu = self.core.finder, QMenu(self)
+        for i, t in enumerate(finder.tracks):
+            minutes, seconds = divmod(int(t["start"]), 60)
+            action = menu.addAction(f"{minutes}:{seconds:02}   {t['artist']} – {t['title']}".replace("&", "&&"),
+                                    lambda i=i: finder.jump(i))
+            action.setCheckable(True)
+            action.setChecked(i == finder.item)
+            action.setEnabled(self.core.playback.can_seek)
+        menu.exec(self.playlist.mapToGlobal(self.playlist.rect().bottomLeft()))
 
     def _view(self, view: str) -> None:
         self.core.store.set("view", view)
@@ -367,7 +427,7 @@ class LyricsPage(Page):
 
     def _ask(self) -> None:
         self.asking = True
-        self.query.setText(f"{self.song.artist} – {self.song.title}")
+        self.query.setText("" if self.song.heard and not self.core.finder.tracks else f"{self.song.artist} – {self.song.title}")
         self.refresh()
         self.query.setFocus()
         self.query.selectAll()
@@ -402,8 +462,8 @@ class LyricsPage(Page):
             self.core.open_player()
 
     def _build(self, song: Song) -> None:
-        built = (song.key, len(song.lines), song.title)
-        if built != self._built:
+        built = (song.key, song.heard or len(song.lines), song.title)
+        if built != self._built or any(i >= len(song.lines) for i in self._rows):
             self._built = built
             while self.rows_box.count():
                 old = self.rows_box.takeAt(0).widget()
@@ -411,13 +471,13 @@ class LyricsPage(Page):
                     old.hide()
                     old.deleteLater()
             self._rows = {}
-            for i, line in enumerate(song.lines):
-                if line:
-                    self._rows[i] = LineRow(self, i, line)
-                    self.rows_box.addWidget(self._rows[i])
             self.rows_box.addStretch()
             self._active = -1
             self.scroll.verticalScrollBar().setValue(0)
+        for i, line in enumerate(song.lines):  # записанное на слух растёт, поэтому добавляем только новое
+            if line and i not in self._rows:
+                self._rows[i] = LineRow(self, i, line)
+                self.rows_box.insertWidget(self.rows_box.count() - 1, self._rows[i])
         known = self.core.store.known()
         for i, row in self._rows.items():
             row.words.set_text(song.lines[i], known)
@@ -935,7 +995,7 @@ class Swatch(QAbstractButton):
         self.name, self.colors = name, colors
         self.setCheckable(True)
         self.setAccessibleName(name)
-        self.setFixedSize(112, 84)
+        self.setFixedSize(106, 84)
         self.setCursor(Qt.PointingHandCursor)
 
     def paintEvent(self, _event) -> None:
@@ -1020,7 +1080,7 @@ class SettingsPage(Page):
         look, look_box = panel()
         look_box.addWidget(label("Внешний вид", 16, 700))
         swatches = QHBoxLayout()
-        swatches.setSpacing(10)
+        swatches.setSpacing(5)
         group = QButtonGroup(self)
         for name, colors in style.THEMES.items():
             s = Swatch(name, colors)
@@ -1054,6 +1114,12 @@ class SettingsPage(Page):
                      "pause_on_word")
         self._row(other_box, "YouTube и другие плееры", "Браузер, Spotify и прочие. Показывается тот, что сейчас играет",
                   Toggle(store.get("any_player"), self._any_player))
+        self._toggle(other_box, "Узнавать песни по звуку", "Для сборников и роликов без понятного названия. "
+                     "Звук остаётся на компьютере, отправляется только его отпечаток", "by_sound")
+        self.words_toggle = self._row(
+            other_box, "Записывать слова на слух", f"Если текста песни нет нигде. Один раз скачает {MODEL_MB} МБ",
+            Toggle(store.get("by_words"), self._by_words))
+        core.modelChanged.connect(self.refresh)
         self._row(other_box, "Запускать вместе с Windows", "Сразу в трей, без окна",
                   Toggle(store.get("autostart"), core.set_autostart))
         self.shortcut = button("Создать", self._shortcut, chip=True)
@@ -1070,7 +1136,8 @@ class SettingsPage(Page):
 
     def refresh(self) -> None:
         for toggle, value in ((self.widget_toggle, self.core.store.get("widget")),
-                              (self.top_toggle, self.core.store.get("widget_mode") == "top")):
+                              (self.top_toggle, self.core.store.get("widget_mode") == "top"),
+                              (self.words_toggle, self.core.store.get("by_words"))):
             toggle.blockSignals(True)
             toggle.setChecked(value)
             toggle.blockSignals(False)
@@ -1088,7 +1155,9 @@ class SettingsPage(Page):
         texts.setSpacing(0)
         texts.addWidget(label(title, 14, 500))
         if note:
-            texts.addWidget(label(note, 13, muted=True))
+            hint = label(note, 13, muted=True, wrap=True)
+            hint.setMinimumWidth(120)  # иначе в узком окне строка не переносится, а уезжает вбок
+            texts.addWidget(hint)
         row.addLayout(texts, 1)
         row.addWidget(control)
         box.addSpacing(4)
@@ -1107,6 +1176,12 @@ class SettingsPage(Page):
         slider.setFixedWidth(200)
         slider.valueChanged.connect(lambda v: self._set(key, v, self.core.styleChanged))
         self._row(box, title, "", slider)
+
+    def _by_words(self, on: bool) -> None:
+        if on:
+            self.core.finder.allow_words()
+        else:
+            self._set("by_words", False, self.core.songChanged)
 
     def _any_player(self, on: bool) -> None:
         self._set("any_player", on)

@@ -13,6 +13,7 @@ import requests
 from PySide6.QtCore import QObject, QRunnable, QThreadPool, QTimer, Signal, Slot
 
 from . import online, text
+from .finder import Finder
 from .media import DemoMedia, Playback, SystemMedia, Track
 from .store import Store
 
@@ -80,7 +81,14 @@ class Song:
     english: bool = True
     offset: float = 0.0
     browser: bool = False
+    mix: bool = False        # песня внутри длинного ролика
+    start: float = 0.0       # с какой секунды ролика она звучит
+    stage: str = ""          # чем программа занята, пока текста нет
+    heard: bool = False      # строки записаны на слух
+    guide: list[float] | None = None  # таймкоды оригинала: годятся, когда известна хотя бы одна строка
+    note: str = ""           # пояснение над текстом
     draft: bool = False      # строки пока от запасного переводчика
+    words_draft: bool = False  # и слова тоже
     waiting: bool = False    # ждём, когда переводчик снова ответит
     title_ru: str | None = None                             # None — ещё не переводили
     words: dict[str, int] = field(default_factory=dict)     # все слова: номер строки
@@ -96,9 +104,16 @@ class Song:
         self.lines, self.times = data["lines"], data["times"]
         self.ru = data.get("ru") or [""] * len(self.lines)
         self.title_ru, self.words_ru = data.get("title_ru"), data.get("words_ru") or {}
+        self.guide, self.note, self.stage = data.get("guide"), data.get("note") or "", ""
         self.words = text.song_words(self.lines)
         self.english, self.offset = data["english"], row["offset"]
         self.state = "ready" if self.lines else "missing"
+
+    def data(self) -> dict:
+        times = None if self.guide else self.times  # подогнанное по кавером время для другой записи не годится
+        return {"times": times, "lines": self.lines, "english": self.english, "guide": self.guide, "note": self.note,
+                "title_ru": self.title_ru, "ru": None if self.draft else self.ru,
+                "words_ru": {} if self.words_draft else self.words_ru}
 
     def useful_words(self) -> list[str]:
         return [w for w in self.words if text.is_useful(w)]
@@ -113,6 +128,7 @@ class Core(QObject):
     notify = Signal(str, str)     # подсказка у часов: заголовок, текст
     styleChanged = Signal()       # тема, размер, цвет обложки
     widgetChanged = Signal()      # показать/скрыть/перезакрепить виджет
+    modelChanged = Signal()       # скачивается или скачалась модель распознавания слов
 
     def __init__(self, demo: bool = False):
         super().__init__()
@@ -130,6 +146,8 @@ class Core(QObject):
         self._clock.timeout.connect(self._on_clock)
         self._last_tick = 0.0
 
+        self.watched = lambda: True  # видит ли человек окно или виджет: без этого не слушаем
+        self.finder = Finder(self)
         self.demo = demo
         media = DemoMedia if demo else SystemMedia
         self.media = media(
@@ -141,11 +159,15 @@ class Core(QObject):
     def start(self) -> None:
         self.media.start()
 
+    def in_main(self, fn) -> None:
+        self._main.call.emit(fn)
+
     def background(self, fn, done=None, failed=None) -> None:
         self._pool.start(_Job(self._main, fn, done, failed))
 
     def shutdown(self) -> None:
         self._clock.stop()
+        self.finder.wait()
         self.media.stop()
         self._pool.clear()
         self._pool.waitForDone(1500)
@@ -153,18 +175,38 @@ class Core(QObject):
 
     # --- плеер ---
     def _on_track(self, track: Track | None) -> None:
-        same = track and self.track and track.key == self.track.key
-        self.track = track
-        if same and self.song.state != "missing":
+        old, self.track = self.track, track
+        if track and old and track.key == old.key and online.is_mix(track) == online.is_mix(old) and (
+                self.song.state != "missing" or abs(track.duration - old.duration) < 3):
             self.styleChanged.emit()  # приехала обложка или длительность
             return
+        self.finder.close()
         self.line = -1
         self.song = None
-        if track:
+        if online.is_mix(track):
+            self.finder.open(track)
+        elif track:
             self.song = Song(track.key, track.artist, track.title, track.duration, browser=track.browser)
             self.load_song(self.song, count_play=True)
         self.styleChanged.emit()
         self.songChanged.emit()
+
+    def new_song(self, artist: str, title: str, start: float = 0.0, duration: float = 0.0, stage: str = "") -> Song:
+        """Песня внутри ролика."""
+        return Song(Track(title, artist).key, artist, title, duration, browser=True, mix=True, start=start, stage=stage)
+
+    def show_song(self, song: Song, load: bool = True) -> None:
+        """Сменить песню, не меняя ролика."""
+        self.song, self.line = song, -1
+        if load and not song.stage and not song.lines:
+            self.load_song(song, count_play=True)
+        self.styleChanged.emit()
+        self.songChanged.emit()
+        self.refresh_line()
+
+    def refresh_line(self) -> None:
+        self.line = -2  # строка та же, а время или текст поменялись: сообщить заново
+        self._show_line(self.playback.now())
 
     def _on_playback(self, playback: Playback) -> None:
         changed = playback.playing != self.playback.playing or playback.can_seek != self.playback.can_seek
@@ -173,36 +215,44 @@ class Core(QObject):
             self._clock.start()
         elif not playback.playing and self._clock.isActive():
             self._clock.stop()
+            self.finder.stop()
         if changed:
             self.playbackChanged.emit()
         self._on_clock()
 
     def _on_clock(self) -> None:
         position = self.playback.now()
-        song = self.song
-        if song and song.times:
-            line = text.line_at(song.times, position + song.offset + 0.15)
-            if line != self.line:
-                self.line = line
-                self.lineChanged.emit(line)
         now = time.monotonic()
         if now - self._last_tick > 0.5:
             self._last_tick = now
             self.tick.emit(position)
+            self.finder.follow(position)
+        self._show_line(position)
+
+    def _show_line(self, position: float) -> None:
+        song = self.song
+        if song and song.times:
+            line = text.line_at(song.times, position - song.start + song.offset + 0.15)
+            if line != self.line:
+                self.line = line
+                self.lineChanged.emit(line)
 
     def command(self, name: str, seconds: float = 0.0) -> None:
+        if name in ("next", "prev") and self.finder.step(1 if name == "next" else -1):
+            return
         self.media.command(name, seconds)
 
     def replay_line(self, song: Song, index: int) -> None:
         if song is self.song and song.times:
-            self.command("seek", song.times[index] - song.offset)
+            self.command("seek", song.start + song.times[index] - song.offset)
             self.command("play")
 
     def shift(self, seconds: float) -> None:
         """Подвинуть текст, если он спешит или отстаёт. Запоминается для песни."""
         if self.song and self.song.times:
             self.song.offset = round(self.song.offset + seconds, 2)
-            self.store.set_offset(self.song.key, self.song.offset)
+            if not self.song.guide and not self.song.heard:
+                self.store.set_offset(self.song.key, self.song.offset)
             self._on_clock()
 
     def word_opened(self) -> None:
@@ -227,12 +277,17 @@ class Core(QObject):
 
     def sync_line(self, song: Song, index: int) -> None:
         """«Сейчас звучит эта строка»: подвинуть весь текст под неё."""
-        if song is self.song and song.times:
-            self.shift(song.times[index] - self.playback.now() - song.offset)
+        if song is not self.song:
+            return
+        if song.guide and not song.times:
+            song.times = song.guide
+            self.songChanged.emit()
+        if song.times:
+            self.shift(song.times[index] - (self.playback.now() - song.start) - song.offset)
 
     # --- тексты ---
     def load_song(self, song: Song, count_play: bool = False) -> None:
-        song.state = "loading"
+        song.state, song.stage = "loading", ""
         row = self.store.song(song.key)
         if row and row["lyrics"]["lines"]:
             song.fill(row)
@@ -244,8 +299,14 @@ class Core(QObject):
             self._loaded(song, {"times": [t for t, _, _ in DEMO_LYRICS], "english": True,
                                 "lines": [s for _, s, _ in DEMO_LYRICS], "ru": [r for _, _, r in DEMO_LYRICS]})
             return
+        if song.mix:
+            def fetch() -> dict | None:
+                return online.mix_lyrics(song.artist, song.title, song.duration)
+        else:
+            def fetch() -> dict | None:
+                return online.fetch_lyrics(song.artist, song.title, song.duration, song.browser)
         self.background(
-            lambda: online.fetch_lyrics(song.artist, song.title, song.duration, song.browser),
+            fetch,
             lambda lyrics: self._loaded(song, lyrics),
             lambda _e: self._failed(song))
 
@@ -256,38 +317,47 @@ class Core(QObject):
     def _loaded(self, song: Song, lyrics: dict | None) -> None:
         if lyrics is None:
             song.state = "missing"
+            if song is self.song and song.browser:
+                self.finder.lost(song)
             if not song.browser:  # ролики без текста не копим: чаще всего это не песни
                 self.store.save_song(song.key, song.artist, song.title, song.duration,
                                      {"lines": [], "times": None, "english": False})
         else:
-            song.fill(self.store.save_song(song.key, lyrics.get("artist") or song.artist,
-                                           lyrics.get("title") or song.title, song.duration, lyrics))
-            self.store.touch_song(song.key)
-            self._translate(song)
+            self.take_lyrics(song, lyrics)
         self.songChanged.emit()
         self._on_clock()
+
+    def take_lyrics(self, song: Song, lyrics: dict) -> None:
+        song.duration = song.duration or lyrics.get("duration") or 0.0
+        song.fill(self.store.save_song(song.key, lyrics.get("artist") or song.artist,
+                                       lyrics.get("title") or song.title, song.duration, lyrics))
+        self.store.touch_song(song.key)
+        self._translate(song)
 
     def find_song(self, song: Song, query: str, done) -> None:
         """Поиск по запросу человека, когда сама программа песню не узнала. done(нашлось)."""
         def found(lyrics: dict | None) -> None:
             if lyrics:
-                if song.duration > online.MIX_SECONDS:  # сборник: храним песню саму по себе, а не под именем ролика
-                    lyrics["times"] = None              # и неизвестно, когда она началась
+                if song.mix:  # храним песню саму по себе, а не под именем ролика
+                    known_start = bool(self.finder.tracks)
+                    if not known_start or abs(lyrics["duration"] - song.duration) > 8:
+                        lyrics["guide"], lyrics["times"] = lyrics["times"], None  # когда она началась, неизвестно
                     song.key = Track(lyrics["title"], lyrics["artist"]).key
+                    song.offset = 0.0
+                    self.finder.rename(lyrics["artist"], lyrics["title"])
+                song.heard = False
                 self._loaded(song, lyrics)
             done(bool(lyrics))
         self.background(lambda: online.fetch_lyrics("", query, 0, browser=True), found, lambda _e: done(False))
 
     def _translate(self, song: Song) -> None:
         """Строки, название и каждое слово — тремя независимыми запросами; готовое не повторяем."""
-        if not song.english:
+        if not song.english or song.heard:
             return
 
         def keep(name: str, value) -> None:
             setattr(song, name, value)
-            self.store.save_song(song.key, song.artist, song.title, song.duration, {
-                "times": song.times, "lines": song.lines, "english": song.english, "ru": song.ru,
-                "title_ru": song.title_ru, "words_ru": song.words_ru})
+            self.store.save_song(song.key, song.artist, song.title, song.duration, song.data())
             self.songChanged.emit()
 
         def lines_ready(ru: list[str]) -> None:
@@ -303,20 +373,35 @@ class Core(QObject):
             if not any(song.ru):
                 song.draft = True
                 self.background(lambda: online.backup_lines(song.lines), draft_ready)
-            self._retry_later(song)
+            self.retry_later(song)
 
         def failed(_error) -> None:
-            self._retry_later(song)
+            self.retry_later(song)
+
+        def words_ready(ru: dict[str, str]) -> None:
+            song.words_draft = False
+            keep("words_ru", ru)
+
+        def words_draft(ru: dict[str, str]) -> None:
+            if song.words_draft:
+                song.words_ru = ru
+                self.songChanged.emit()
+
+        def words_failed(error) -> None:
+            if not song.words_ru:
+                song.words_draft = True
+                words = song.useful_words()[:60]
+                self.background(lambda: dict(zip(words, online.backup_lines(words))), words_draft)
+            self.retry_later(song)
 
         if song.draft or not any(song.ru):
             self.background(lambda: online.translate_lines(song.lines), lines_ready, lines_failed)
         if song.title_ru is None:
             self.background(lambda: online.translate_title(song.title), lambda ru: keep("title_ru", ru), failed)
-        if not song.words_ru:
-            self.background(lambda: online.translate_words(song.lines, song.words),
-                            lambda ru: keep("words_ru", ru), failed)
+        if song.words_draft or not song.words_ru:
+            self.background(lambda: online.translate_words(song.lines, song.words), words_ready, words_failed)
 
-    def _retry_later(self, song: Song) -> None:
+    def retry_later(self, song: Song) -> None:
         """Перевод не пришёл: сказать об этом и повторить самим, один раз на все отказы песни."""
         if song.waiting:
             return
@@ -325,7 +410,7 @@ class Core(QObject):
         def again() -> None:
             song.waiting = False
             if song is self.song:
-                self._translate(song)
+                self.finder.catch_up(song) if song.heard else self._translate(song)
                 self.songChanged.emit()
         QTimer.singleShot(round(max(online.translator_pause(), 20) * 1000) + 1000, again)
         self.songChanged.emit()

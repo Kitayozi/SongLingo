@@ -3,6 +3,7 @@
 python main.py           обычный запуск
 python main.py --quiet   сразу в трей, без окна
 python main.py --demo    вымышленная песня, чтобы посмотреть без музыки
+python main.py --quit    закрыть уже открытую программу (так делает установщик)
 """
 from __future__ import annotations
 
@@ -43,6 +44,8 @@ class App:
         self.flyout = Flyout(self.core, self.card, self.window.open_page)
         self.tray = Tray(self.core, self.flyout, self.window.open_page, self.quit)
 
+        self.core.watched = lambda: self.widget.isVisible() or (self.window.isVisible() and not self.window.isMinimized())
+
     def apply_theme(self) -> None:
         store, track = self.core.store, self.core.track
         color = None
@@ -79,7 +82,7 @@ def already_running() -> bool:
     socket = QLocalSocket()
     socket.connectToServer(CHANNEL)
     if socket.waitForConnected(300):
-        socket.write(b"show")
+        socket.write(b"quit" if "--quit" in sys.argv else b"show")
         socket.waitForBytesWritten(300)
         return True
     return False
@@ -90,14 +93,19 @@ def main() -> int:
     qt = QApplication(sys.argv)
     qt.setApplicationName("SongLingo")
     qt.setQuitOnLastWindowClosed(False)
-    if already_running():
+    if already_running() or "--quit" in sys.argv:
         return 0
     ctypes.windll.kernel32.CreateMutexW(None, False, CHANNEL_MUTEX)  # по нему установщик видит, что программа открыта
     QLocalServer.removeServer(CHANNEL)
     server = QLocalServer()
     server.listen(CHANNEL)
     app = App(qt)
-    server.newConnection.connect(lambda: (server.nextPendingConnection(), app.window.open_page("now")))
+
+    def visitor() -> None:  # вторую копию просили открыть окно или закрыть программу
+        socket = server.nextPendingConnection()
+        socket.waitForReadyRead(300)
+        app.quit() if bytes(socket.readAll()) == b"quit" else app.window.open_page("now")
+    server.newConnection.connect(visitor)
     app.start()
     code = qt.exec()
     sys.stdout and sys.stdout.flush()

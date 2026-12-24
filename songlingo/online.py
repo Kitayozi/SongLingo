@@ -20,9 +20,10 @@ DICTIONARY = "https://api.dictionaryapi.dev/api/v2/entries/en/"
 TTS = "https://translate.google.com/translate_tts"
 CHUNK = 1500  # символов за один запрос перевода
 MIX_SECONDS = 15 * 60  # ролик длиннее — это сборник, а не песня
+YOUTUBE = "https://www.youtube.com/youtubei/v1/"
 
 http = requests.Session()
-http.headers["User-Agent"] = "SongLingo/1.0"
+http.headers["User-Agent"] = "SongLingo/1.1"
 
 
 # ---------- тексты песен ----------
@@ -105,7 +106,10 @@ def fetch_lyrics(artist: str, title: str, duration: float, browser: bool = False
         return None
     if browser:
         artist, title = found["artistName"], _track_name(found)
+    return _lyrics(found, artist, title)
 
+
+def _lyrics(found: dict, artist: str, title: str) -> dict | None:
     if found.get("syncedLyrics"):
         pairs = text.parse_lrc(found["syncedLyrics"])
         times, lines = [t for t, _ in pairs], [s for _, s in pairs]
@@ -114,7 +118,144 @@ def fetch_lyrics(artist: str, title: str, duration: float, browser: bool = False
     if not any(lines):
         return None
     return {"times": times, "lines": lines, "english": text.is_english(lines), "ru": None,
-            "artist": artist, "title": title}
+            "artist": artist, "title": title, "duration": found.get("duration") or 0.0}
+
+
+# ---------- сборники ----------
+
+def is_mix(track) -> bool:
+    return bool(track and track.browser and track.duration > MIX_SECONDS)
+
+
+def _youtube(path: str, **body) -> dict:
+    client = {"clientName": "WEB", "clientVersion": "2.20261201.00.00", "hl": "en"}
+    r = http.post(YOUTUBE + path, params={"prettyPrint": "false"}, json={"context": {"client": client}, **body}, timeout=15)
+    r.raise_for_status()
+    return r.json()
+
+
+def _walk(node, key: str):
+    """Все значения с этим ключом, на какой бы глубине ответа они ни лежали."""
+    if isinstance(node, dict):
+        for k, v in node.items():
+            if k == key:
+                yield v
+            yield from _walk(v, key)
+    elif isinstance(node, list):
+        for v in node:
+            yield from _walk(v, key)
+
+
+def _said(node) -> str:
+    return (node or {}).get("simpleText") or "".join(r.get("text", "") for r in (node or {}).get("runs", []))
+
+
+def _seconds(clock: str) -> int:
+    total = 0
+    for part in clock.split(":"):
+        total = total * 60 + int(part) if part.strip().isdigit() else 0
+    return total
+
+
+def find_video(channel: str, title: str, duration: float) -> str | None:
+    """Windows не говорит адрес ролика, поэтому ищем его по названию, каналу и длине до секунды."""
+    best, score = None, 0.0
+    for v in _walk(_youtube("search", query=f"{title} {channel}"), "videoRenderer"):
+        if abs(_seconds(_said(v.get("lengthText"))) - duration) > 2:
+            continue
+        same_title = _similar(text.plain(_said(v.get("title"))), text.plain(title))
+        same_channel = _similar(text.plain(_said(v.get("ownerText"))), text.plain(channel))
+        if (same_title > 0.75 or same_channel > 0.85) and same_title + same_channel > score:
+            best, score = v["videoId"], same_title + same_channel
+    return best
+
+
+def _tracks_key(channel: str, title: str, duration: float) -> str:
+    return f"mix:{channel}:{title}:{round(duration / 3)}"
+
+
+def keep_tracks(store: Store, channel: str, title: str, duration: float, tracks: list[dict]) -> None:
+    store.remember(_tracks_key(channel, title, duration), tracks)
+
+
+def video_tracks(store: Store, channel: str, title: str, duration: float) -> list[dict]:
+    """Песни длинного ролика с временем начала: из глав или из описания. Пусто, если списка нет."""
+    if hit := store.cached(_tracks_key(channel, title, duration)):
+        return hit
+    video = find_video(channel, title, duration)
+    if not video:
+        return []
+    page = _youtube("next", videoId=video)
+    chapters = {_seconds(_said(c.get("timeDescription"))): _said(c.get("title"))
+                for c in _walk(page, "macroMarkersListItemRenderer")}
+    described = [a["content"] for key in ("attributedDescription", "attributedDescriptionBodyText")
+                 for a in _walk(page, key) if isinstance(a, dict) and a.get("content")]
+    lists = [sorted((float(t), name) for t, name in chapters.items())] + [text.parse_tracklist(d) for d in described]
+    tracks = max((text.tracks_of(m, channel, duration) for m in lists), key=len)
+    if tracks:
+        keep_tracks(store, channel, title, duration, tracks)
+    return tracks
+
+
+def mix_lyrics(artist: str, title: str, duration: float) -> dict | None:
+    """Текст песни из сборника: ищем саму запись по любому из исполнителей, потом текст оригинала."""
+    title = text.clean_title(title)
+    pairs = [(name, title) for name in text.artists(artist)[:3]] + [(text.first_artist(title), text.clean_title(artist))]
+    for who, what in pairs:
+        own = [r for r in _search(artist_name=who, track_name=what)
+               if (r.get("syncedLyrics") or r.get("plainLyrics")) and text.plain(who) in text.plain(r["artistName"])
+               and _similar(text.plain(_track_name(r)), text.plain(what)) > 0.78]
+        if own:
+            best = min(own, key=lambda r: (not r.get("syncedLyrics"),
+                                           abs((r.get("duration") or 0) - duration) if duration else 0))
+            return _lyrics(best, artist, title)
+    return original_lyrics(title, [])
+
+
+def original_lyrics(title: str, heard: list[str]) -> dict | None:
+    """Текст песни с таким же названием у другого исполнителя: для каверов и ремиксов.
+
+    Одинаково называются разные песни. Если что-то уже услышано, выбираем по словам, иначе берём текст,
+    который встречается у большинства. Время у кавера своё, поэтому таймкоды отдаём отдельно, в guide.
+    """
+    groups: list[list[tuple[dict, set[str]]]] = []
+    for r in _search(track_name=title):
+        if _similar(text.plain(_track_name(r)), text.plain(title)) < 0.85:
+            continue
+        words = set(text.words_of(text.STAMP.sub(" ", r.get("syncedLyrics") or r.get("plainLyrics") or "")))
+        if len(words) < 15:
+            continue
+        for group in groups:
+            if len(words & group[0][1]) / len(words | group[0][1]) > 0.5:
+                group.append((r, words))
+                break
+        else:
+            groups.append([(r, words)])
+    if not groups:
+        return None
+    if heard:
+        def score(group) -> float:
+            found = _lyrics(group[0][0], "", title)
+            lines = found["lines"] if found else []
+            times = [0.0] * len(lines)
+            return sum(text.find_line(lines, times, h, 0.0) >= 0 for h in heard) / len(heard)
+        group = max(groups, key=score)
+        if score(group) < 0.4:
+            return None
+    else:
+        group = max(groups, key=len)
+        if len(group) < 3 or len(group) < sum(map(len, groups)) * 0.6:
+            return None
+    names = [text.plain(text.first_artist(r["artistName"])) for r, _ in group]
+    best = max(group, key=lambda g: (bool(g[0].get("syncedLyrics")),
+                                     names.count(text.plain(text.first_artist(g[0]["artistName"])))))[0]
+    lyrics = _lyrics(best, best["artistName"], title)
+    if not lyrics or not lyrics["english"]:
+        return None
+    lyrics["guide"], lyrics["times"] = lyrics["times"], None
+    lyrics["note"] = f"Это текст оригинала ({lyrics.pop('artist')}): у этой версии слова могут немного отличаться."
+    lyrics.pop("title"), lyrics.pop("duration")
+    return lyrics
 
 
 # ---------- перевод ----------
@@ -126,6 +267,7 @@ class TranslatorBusy(requests.RequestException):
 class _Pause:
     until = 0.0
     length = 60.0
+    backup_until = 0.0  # у запасного переводчика норма на сутки
 
     @classmethod
     def left(cls) -> float:
@@ -156,11 +298,20 @@ def _google(query: str, *parts: str, source: str = "en", target: str = "ru") -> 
     return r.json()
 
 
+def trouble(error: Exception) -> str:
+    """Почему нет перевода — словами для человека."""
+    if isinstance(error, TranslatorBusy):
+        return "Переводчики просят подождать: сегодня было слишком много запросов. Попробуй позже."
+    return "Перевод не загрузился. Проверь интернет."
+
+
 def _mymemory(query: str) -> str:
+    if time.monotonic() < _Pause.backup_until:
+        raise TranslatorBusy("запасной переводчик исчерпан")
     r = http.get(MYMEMORY, params={"q": query, "langpair": "en|ru"}, timeout=12)
-    r.raise_for_status()
-    data = r.json()
+    data = r.json() if r.status_code in (200, 429) else r.raise_for_status() or {}
     if data.get("quotaFinished") or str(data.get("responseStatus")) != "200":
+        _Pause.backup_until = time.monotonic() + 3600
         raise TranslatorBusy("запасной переводчик исчерпан на сегодня")
     return data["responseData"]["translatedText"]
 
@@ -239,6 +390,13 @@ def translate_words(lines: list[str], words: dict[str, int]) -> dict[str, str]:
     if missed:
         out.update(zip(missed, (s.strip(" .!?").lower() for s in _translate_block(missed))))
     return out
+
+
+def translate_heard(new: list[str], lines: list[str], words: dict[str, int]) -> tuple[list[str], dict[str, str]]:
+    """Новые строки и их новые слова одним запросом: строки приходят каждые несколько секунд."""
+    marked = [text.mark_word(lines[i], w) for w, i in words.items()]
+    out = _translate_block(new + marked)
+    return out[:len(new)], {w: ru for w, ru in zip(words, map(text.marked, out[len(new):])) if ru}
 
 
 def _item(data: list, index: int) -> list:

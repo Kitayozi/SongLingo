@@ -9,7 +9,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from songlingo import media, online, text  # noqa: E402
+from songlingo import ear, finder, media, online, text  # noqa: E402
 from songlingo.desktop import key_name  # noqa: E402
 from songlingo.store import Store, next_review  # noqa: E402
 from songlingo.window import gap_line, same_answer  # noqa: E402
@@ -107,6 +107,16 @@ class OnlineTest(unittest.TestCase):
             self.assertEqual(post.call_count, 1)
             self.assertGreater(online.translator_pause(), 50)
 
+    def test_spent_backup_translator_is_not_asked_again(self):
+        spent = SimpleNamespace(status_code=429, json=lambda: {"responseStatus": 429, "quotaFinished": None})
+        with mock.patch.object(online._Pause, "backup_until", 0.0), mock.patch.object(online.http, "get", return_value=spent) as get:
+            for _ in range(2):
+                with self.assertRaises(online.TranslatorBusy) as caught:
+                    online._mymemory("x")
+            self.assertEqual(get.call_count, 1)
+        self.assertIn("подождать", online.trouble(caught.exception))
+        self.assertIn("интернет", online.trouble(ValueError()))
+
     def test_backup_translator_keeps_lines_in_place(self):
         asked = []
 
@@ -128,6 +138,217 @@ class OnlineTest(unittest.TestCase):
     def test_sparse_word_answer(self):
         card = online.parse_google_word("xyz", [[["Икс"]]])
         self.assertEqual((card["base"], card["translation"], card["variants"]), ("xyz", "икс", []))
+
+
+class MixTest(unittest.TestCase):
+    DESCRIPTION = """Подпишись! Премьера 18:30
+    00:00 - One, Two - Harbor Lights
+    02:14 Some Band – Paper Tide (Official Audio)
+    [4:51] Third & Fourth - Silver
+    1:02:03 Last One - Goodnight"""
+
+    def test_tracklist_from_description(self):
+        moments = text.parse_tracklist(self.DESCRIPTION.split("\n", 1)[1])
+        self.assertEqual([m[0] for m in moments], [0, 134, 291, 3723])
+        tracks = text.tracks_of(moments[:3], "Channel", 420)
+        self.assertEqual([(t["start"], t["end"], t["artist"], t["title"]) for t in tracks],
+                         [(0, 134, "One, Two", "Harbor Lights"), (134, 291, "Some Band", "Paper Tide"),
+                          (291, 420, "Third & Fourth", "Silver")])
+
+    def test_numbered_list_and_stamp_at_the_end(self):
+        self.assertEqual(text.parse_tracklist("1. A - B 0:00\n2) C - D (3:05)\n03. E - F 6:10"),
+                         [(0, "A - B"), (185, "C - D"), (370, "E - F")])
+
+    def test_lecture_chapters_are_not_songs(self):
+        chapters = [(0.0, "Intro"), (700.0, "Theory"), (1500.0, "Questions"), (2300.0, "Bye")]
+        self.assertEqual(text.tracks_of(chapters, "School", 3000), [])
+
+    def test_artists(self):
+        self.assertEqual(text.artists("A, B & C feat. D"), ["A", "B", "C", "D"])
+        self.assertEqual(text.artists("Maxx"), ["Maxx"])
+
+    def test_video_is_chosen_by_length_and_name(self):
+        def video(vid, title, owner, length):
+            return {"videoRenderer": {"videoId": vid, "title": {"runs": [{"text": title}]},
+                                      "ownerText": {"runs": [{"text": owner}]}, "lengthText": {"simpleText": length}}}
+        answer = {"a": [video("other", "Best songs", "Channel", "41:29"), video("right", "Best songs", "Channel", "39:12"),
+                        video("alien", "Cooking", "Chef", "39:12")]}
+        with mock.patch.object(online, "_youtube", return_value=answer):
+            self.assertEqual(online.find_video("Channel", "Best songs", 2351.6), "right")
+            self.assertIsNone(online.find_video("Nobody", "Nothing", 2351.6))
+
+    def test_cover_is_found_by_any_artist(self):
+        hit = {"artistName": "Two", "trackName": "Tide", "duration": 150, "syncedLyrics": "[00:01.00]the tide and you"}
+        asked = []
+
+        def search(**params):
+            asked.append(params["artist_name"])
+            return [hit] if params["artist_name"] == "Two" else []
+        with mock.patch.object(online, "_search", search):
+            self.assertEqual(online.mix_lyrics("One, Two", "Tide", 151)["times"], [1.0])
+        self.assertEqual(asked, ["One", "Two"])
+
+    def test_original_is_chosen_by_heard_words(self):
+        def song(artist, words):
+            lines = "\n".join(f"[00:{i:02}.00]{w}" for i, w in enumerate(words))
+            return {"artistName": artist, "trackName": "Tide", "duration": 200, "syncedLyrics": lines}
+        first = song("A", ["the harbor is quiet and you are far", "I wait for the silver morning light", "all my letters are paper boats"])
+        second = song("B", ["we dance until the engine starts to burn", "you and me against the city noise", "never let the music slow it down"])
+        with mock.patch.object(online, "_search", return_value=[first, second]):
+            self.assertIsNone(online.original_lyrics("Tide", []))  # спор один на один: не угадываем
+            found = online.original_lyrics("Tide", ["you and me against the city noise"])
+        self.assertEqual((found["guide"], found["times"]), ([0.0, 1.0, 2.0], None))
+        self.assertIn("(B)", found["note"])
+
+    def test_heard_text_is_cleaned(self):
+        self.assertEqual([s for _, s in text.heard_lines(" ♪ With you, with you ♪")], ["With you, with you"])
+        for junk in ("[Music]", " Thanks for watching!", "♪♪", "(upbeat music)", " you"):
+            self.assertEqual(text.heard_lines(junk), [])
+        parts = text.heard_lines("I don't know what you've been told But time is running out, so spending like it's gold")
+        self.assertEqual([s for _, s in parts][:2], ["I don't know what you've been told", "But time is running out"])
+        self.assertEqual(sorted(t for t, _ in parts), [t for t, _ in parts])
+        self.assertTrue(text.is_foreign_mark("[speaking in foreign language]"))
+
+    def test_heard_line_is_found_in_lyrics(self):
+        lines = ["I got my head out the sunroof", "I'm blasting our favorite tunes", "", "I got my head out the sunroof"]
+        times = [10.0, 14.0, 18.0, 90.0]
+        self.assertEqual(text.find_line(lines, times, "I got my head out the sun roof", 12), 0)
+        self.assertEqual(text.find_line(lines, times, "I got my head out the sunroof", 88), 3)
+        self.assertEqual(text.find_line(lines, times, "I'm passing out favorite tunes", 12), 1)
+        self.assertEqual(text.find_line(lines, times, "something else entirely here", 12), -1)
+        self.assertEqual(text.find_line(["we run", "I ain't worried 'bout it"], [0.0, 5.0], "I'm worried about it", 5), 1)
+
+
+class FakeCore:
+    """Core без окон, сети и базы — ровно то, чем пользуется Finder."""
+
+    def __init__(self, tracks=(), by_words=False):
+        from songlingo.core import Song
+        self.Song, self.listed = Song, list(tracks)
+        self.store = SimpleNamespace(get={"by_sound": True, "by_words": by_words}.get, set=lambda *_: None)
+        self.playback = SimpleNamespace(now=lambda: self.at, playing=True, can_seek=True)
+        self.media = SimpleNamespace(command=lambda *a: self.sent.append(a))
+        self.songChanged = self.modelChanged = SimpleNamespace(emit=lambda: None)
+        self.notify = SimpleNamespace(emit=lambda *a: self.told.append(a))
+        self.at, self.song, self.track, self.sent, self.told, self.shown = 0.0, None, None, [], [], []
+        self.watched = lambda: False  # слух не включаем
+
+    def background(self, _fn, done=None, _failed=None):
+        done(self.listed)
+
+    def new_song(self, artist, title, start=0.0, duration=0.0, stage=""):
+        return self.Song(f"{artist}\n{title}".casefold(), artist, title, duration, browser=True, mix=True, start=start, stage=stage)
+
+    def show_song(self, song, load=True):
+        self.song = song
+        self.shown.append(song.title)
+
+    def refresh_line(self):
+        pass
+
+
+class FinderTest(unittest.TestCase):
+    TRACK = media.Track("Best songs", "Channel", duration=2400, source="Chrome")
+    LIST = [{"start": 0.0, "end": 100.0, "artist": "A", "title": "One"}, {"start": 100.0, "end": 200.0, "artist": "B", "title": "Two"}]
+
+    def test_song_follows_the_video(self):
+        core = FakeCore([dict(t) for t in self.LIST])
+        guide = finder.Finder(core)
+        guide.open(self.TRACK)
+        core.at = 150
+        guide.follow(150)
+        guide.follow(151)
+        self.assertEqual(core.shown, ["Best songs", "One", "Two"])
+        self.assertEqual(core.song.start, 100)
+        self.assertTrue(guide.step(-1))   # с середины песни — к её началу
+        self.assertEqual(core.sent[0], ("seek", 100.1))
+        self.assertFalse(guide.step(1))   # последняя: решает плеер
+
+    def test_start_is_corrected_by_print(self):
+        core = FakeCore([dict(t) for t in self.LIST])
+        guide = finder.Finder(core)
+        guide.open(self.TRACK)
+        guide._matched({"artist": "A", "title": "One", "offset": 20.0}, 21.4)
+        self.assertAlmostEqual(core.song.start, 1.4)
+        guide._matched({"artist": "A", "title": "One", "offset": 20.0}, 90.0)  # ошибка отпечатка: не верим
+        self.assertAlmostEqual(core.song.start, 1.4)
+
+    def test_without_list_songs_are_recognised_one_after_another(self):
+        core = FakeCore()
+        guide = finder.Finder(core)
+        guide.open(self.TRACK)
+        guide._matched({"artist": "A", "title": "One", "offset": 30.0}, 40.0)
+        self.assertEqual((core.song.title, core.song.start), ("One", 10.0))
+        core.song.state = "ready"
+        guide._matched({"artist": "B", "title": "Two", "offset": 5.0}, 215.0)
+        guide._matched({"artist": "A", "title": "One", "offset": 30.0}, 41.0)  # отмотали назад
+        self.assertEqual((core.song.title, core.song.start), ("One", 11.0))
+
+    def test_unknown_song_is_reported_once(self):
+        core = FakeCore()
+        guide = finder.Finder(core)
+        guide.open(self.TRACK)
+        for _ in range(4):
+            guide._matched(None, 10.0)
+        self.assertEqual((core.song.state, len(core.told)), ("missing", 1))
+
+    def test_busy_service_is_not_a_miss_and_seek_starts_over(self):
+        core = FakeCore()
+        guide = finder.Finder(core)
+        guide.open(self.TRACK)
+        guide._matched(None, 10.0, False)
+        self.assertEqual((guide._misses, core.song.state), (0, "missing"))
+        self.assertGreater(guide._next, time.monotonic() + 50)
+        guide.follow(5.0)
+        guide.follow(900.0)
+        self.assertLess(guide._next, time.monotonic() + 1)
+
+    def test_heard_words_become_lines_without_repeats(self):
+        core = FakeCore()
+        guide = finder.Finder(core)
+        guide.open(self.TRACK)
+        guide._write_down(core.song)
+        with mock.patch.object(guide, "_translate"):
+            guide._heard([(5.0, "I wait for the morning"), (8.0, "[Music]")])
+            guide._heard([(4.0, "old line again"), (12.0, "and the harbor sleeps")])
+        self.assertEqual(core.song.lines, ["I wait for the morning", "and the harbor sleeps"])
+        self.assertEqual((core.song.state, core.song.times, len(core.song.ru)), ("ready", [5.0, 12.0], 2))
+
+    def test_heard_lines_are_translated_after_the_pause(self):
+        core = FakeCore()
+        guide = finder.Finder(core)
+        guide.open(self.TRACK)
+        song, asked = core.song, []
+        guide._write_down(song)
+        core.retry_later = lambda s: setattr(s, "waiting", True)
+        core.background = lambda fn, done=None, failed=None: (asked.append(1), failed(online.TranslatorBusy()))
+        with mock.patch.object(guide, "_guess"):
+            guide._heard([(5.0, "I wait for the morning")])
+            guide._heard([(12.0, "and the harbor sleeps")])  # на паузе новых запросов нет
+        self.assertEqual((len(asked), song.waiting, song.ru), (1, True, ["", ""]))
+        song.waiting = False
+        core.background = lambda fn, done=None, failed=None: done(fn())
+        with mock.patch.object(online, "translate_heard", side_effect=lambda new, lines, words: (["ru " + s for s in new], {w: "x" for w in words})):
+            guide.catch_up(song)
+        self.assertEqual(song.ru, ["ru I wait for the morning", "ru and the harbor sleeps"])
+        self.assertIn("harbor", song.words_ru)
+
+    def test_original_text_is_tied_to_the_heard_line(self):
+        core = FakeCore([dict(t) for t in self.LIST])
+        guide = finder.Finder(core)
+        guide.open(self.TRACK)
+        song = core.song
+        song.state, song.lines, song.guide = "ready", ["the harbor is quiet tonight", "I wait for the morning light"], [10.0, 20.0]
+        guide._heard([(26.0, "I wait for the morning light")])
+        self.assertEqual((song.times, song.offset), ([10.0, 20.0], -6.0))
+
+    def test_broken_model_file_is_not_kept(self):
+        answer = mock.MagicMock()
+        answer.__enter__.return_value = SimpleNamespace(raise_for_status=lambda: None, headers={}, iter_content=lambda _n: [b"junk"])
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(ear, "MODEL", Path(folder) / "m.bin"), \
+                mock.patch.object(online.http, "get", return_value=answer):
+            self.assertRaises(ValueError, ear.fetch_model, lambda _s: None)
+            self.assertEqual(list(Path(folder).iterdir()), [])
 
 
 class StoreTest(unittest.TestCase):

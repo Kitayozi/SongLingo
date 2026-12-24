@@ -1,6 +1,7 @@
 """Разбор текста: LRC, слова в строке, отбор слов для изучения. Без сети и Qt."""
 from __future__ import annotations
 
+import difflib
 import re
 
 WORD = re.compile(r"[A-Za-z]+(?:['’][A-Za-z]+)*['’]?")
@@ -107,6 +108,110 @@ def video_songs(channel: str, title: str) -> list[tuple[str, str]]:
         out.append((quoted[1], quoted[2]))
     out.append((channel, title))
     return [(first_artist(a), clean_title(t)) for a, t in dict.fromkeys(out)]
+
+
+MOMENT = re.compile(r"[\[(]?(?<![\d:])(?:(\d{1,2}):)?(\d{1,3}):(\d{2})(?![\d:])[\])]?")
+
+
+def parse_tracklist(description: str) -> list[tuple[float, str]]:
+    """Список песен из описания ролика: [(секунда начала, «Исполнитель - Песня»)]."""
+    out: list[tuple[float, str]] = []
+    for raw in description.splitlines():
+        found = MOMENT.search(raw)
+        name = re.sub(r"^\W*\d{1,3}\s*[.)]\s+", "", MOMENT.sub(" ", raw)).strip(" \t-–—|:.•·*►▶#\u200b")
+        if not found or not name:
+            continue
+        start = int(found[1] or 0) * 3600 + int(found[2]) * 60 + int(found[3])
+        if out and start <= out[-1][0]:
+            continue  # время не по порядку — это не список
+        out.append((float(start), name))
+    return out
+
+
+def tracks_of(moments: list[tuple[float, str]], channel: str, duration: float) -> list[dict]:
+    """Главы ролика → песни. Пустой список, если на песни это не похоже (например, главы лекции)."""
+    moments = [m for m in moments if m[0] < duration - 5]
+    if len(moments) < 3 or not 45 <= duration / len(moments) <= 600:
+        return []
+    named = sum(len(DASH.split(name, maxsplit=1)) == 2 for _, name in moments)
+    if named < len(moments) / 2 and not 90 <= duration / len(moments) <= 420:
+        return []
+    out = []
+    for (start, name), end in zip(moments, [m[0] for m in moments[1:]] + [duration]):
+        parts = [p.strip(" \"'“”«»") for p in DASH.split(clean_video(name), maxsplit=1)]
+        artist, title = parts if len(parts) == 2 and all(parts) else (clean_channel(channel), parts[-1] or name)
+        out.append({"start": start, "end": end, "artist": artist, "title": clean_title(title)})
+    return out
+
+
+def artists(names: str) -> list[str]:
+    parts = re.split(r"\s*(?:,|;|/|\bfeat\.?|\bft\.?|\s&\s|\s[xX×]\s|\sand\s|\svs\.?\s)\s*", names)
+    return list(dict.fromkeys(p for p in (p.strip(" ()") for p in parts) if p)) or [names]
+
+
+# --- слова, записанные на слух ---
+
+SOUND_MARK = re.compile(r"\[[^\]]*\]?|\([^)]*\)?|\*[^*]*\*|[♪♫]")
+INVENTED = re.compile(r"^(?:thanks? (?:you )?(?:so much )?for (?:watching|listening).*|(?:please )?(?:like and )?subscribe.*|"
+                      r"you|bye|the end|to be continued.*|.*\b(?:subtitles|captions|transcri\w+) by\b.*)[.!]*$", re.IGNORECASE)
+
+
+def is_foreign_mark(said: str) -> bool:
+    """Модель пишет «[speaking in foreign language]», когда поют не по-английски."""
+    return "foreign" in said.casefold() and bool(SOUND_MARK.search(said))
+
+
+def heard_lines(said: str) -> list[tuple[float, str]]:
+    """Услышанный кусок → строки. Число — примерный сдвиг строки внутри куска, в секундах."""
+    said = " ".join(SOUND_MARK.sub(" ", said).split()).strip(" -\"")
+    if not words_of(said) or INVENTED.match(said):
+        return []
+    lines, line = [], []
+    for word in said.split():
+        long = len(" ".join(line)) >= 24
+        if line and long and (word[:1].isupper() and not re.match(r"I\b|I'", word) or line[-1][-1] in ".!?,"
+                              or len(" ".join(line)) > 52):
+            lines.append(" ".join(line))
+            line = []
+        line.append(word)
+    if lines and len(line) < 2:
+        lines[-1] += " " + " ".join(line)
+    else:
+        lines.append(" ".join(line))
+    out, passed = [], 0
+    for s in lines:
+        out.append((passed / 13, s.rstrip(",")))  # поют примерно по 13 букв в секунду
+        passed += len(s) + 1
+    return out
+
+
+SAME_SOUND = {"bout": "about", "'bout": "about", "cause": "because", "cuz": "because", "em": "them", "til": "until"}
+
+
+def _spoken(line: str) -> list[str]:
+    return [SAME_SOUND.get(w, w) for w in words_of(line)]
+
+
+def find_line(lines: list[str], times: list[float], heard: str, near: float) -> int:
+    """Номер строки текста, с которой начинается услышанное; -1, если не похоже ни на одну."""
+    said = _spoken(heard)
+    if len(said) < 3:
+        return -1
+    best, score = -1, 0.72 if len(said) == 3 else 0.55  # короткое легко спутать
+    for i, line in enumerate(lines):
+        if not line:
+            continue
+        words: list[str] = []
+        for follow in lines[i:]:
+            words += _spoken(follow)
+            if len(words) > len(said):
+                break
+        value = max(difflib.SequenceMatcher(None, said, words[:n], autojunk=False).ratio()
+                    for n in range(len(said) - 1, len(said) + 2))
+        value -= min(abs(times[i] - near), 60) * 0.002  # припев повторяется: берём ближайший
+        if value > score:
+            best, score = i, value
+    return best
 
 
 def plain(value: str) -> str:
