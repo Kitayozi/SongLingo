@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import io
 import os
 import sys
@@ -18,15 +17,11 @@ import wave
 import requests
 
 from . import online
-from .store import HOME
+from .models import SPEECH
 
 SHAZAM = "https://amp.shazam.com/discovery/v5/en/US/iphone/-/tag/"
-MODEL_URL = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en-q5_1.bin"
-MODEL_HASH = "4baf70dd0d7c4247ba2b81fafd9c01005ac77c2f9ef064e00dcf195d0e2fdd2f"
-MODEL_MB = 57
-MODEL = HOME / "models" / "ggml-base.en-q5_1.bin"
 
-PRINTS = (4, 4, 8)   # длина отпечатка по попыткам: короткие узнаются чаще, чем длинные
+PRINTS = (3, 3, 4)   # длина отпечатка по попыткам: короткие узнаются чаще, чем длинные
 KEEP_SECONDS = 20
 SHORT, LONG = 7.0, 13.0  # сколько слушать перед разбором слов: обычно и самое большее
 
@@ -105,32 +100,6 @@ def identify(raw: bytes, rate: int, channels: int) -> dict | None:
 
 # ---------- слова на слух ----------
 
-def has_model() -> bool:
-    return MODEL.exists()
-
-
-def fetch_model(progress) -> None:
-    """Скачать модель. progress(доля от 0 до 1). Файл появляется на месте только целым и проверенным."""
-    if has_model():
-        return
-    MODEL.parent.mkdir(parents=True, exist_ok=True)
-    part, digest, done = MODEL.with_suffix(".part"), hashlib.sha256(), 0
-    try:
-        with online.http.get(MODEL_URL, stream=True, timeout=30) as r, open(part, "wb") as out:
-            r.raise_for_status()
-            size = int(r.headers.get("Content-Length") or MODEL_MB * 1_048_576)
-            for block in r.iter_content(262_144):
-                out.write(block)
-                digest.update(block)
-                done += len(block)
-                progress(min(1.0, done / size))
-        if digest.hexdigest() != MODEL_HASH:
-            raise ValueError("модель скачалась с ошибкой")
-        part.replace(MODEL)
-    finally:
-        part.unlink(missing_ok=True)
-
-
 class _Whisper:
     lock = threading.Lock()
     context = params = None
@@ -138,7 +107,7 @@ class _Whisper:
     @classmethod
     def load(cls) -> None:
         import _pywhispercpp as whisper
-        context = whisper.whisper_init_from_file_with_params(str(MODEL), whisper.whisper_context_default_params())
+        context = whisper.whisper_init_from_file_with_params(str(SPEECH.path()), whisper.whisper_context_default_params())
         if context is None:
             raise OSError("модель распознавания не открылась")
         params = whisper.whisper_full_default_params(whisper.whisper_sampling_strategy.WHISPER_SAMPLING_GREEDY)
@@ -149,8 +118,8 @@ class _Whisper:
         cls.context, cls.params = context, params
 
 
-def transcribe(raw: bytes, rate: int, channels: int) -> list[tuple[float, float, str]]:
-    """[(начало, конец, текст)] в секундах от начала куска."""
+def transcribe(raw: bytes, rate: int, channels: int) -> list[tuple[float, float, str, float]]:
+    """[(начало, конец, текст, уверенность от 0 до 1)] в секундах от начала куска."""
     import _pywhispercpp as whisper
     import numpy as np
     sound = np.frombuffer(raw, np.int16).reshape(-1, channels).mean(axis=1).astype(np.float32) / 32768
@@ -171,8 +140,10 @@ def transcribe(raw: bytes, rate: int, channels: int) -> list[tuple[float, float,
         out = []
         for i in range(whisper.whisper_full_n_segments(c)):
             said = whisper.whisper_full_get_segment_text(c, i)
+            sure = [whisper.whisper_full_get_token_p(c, i, k) for k in range(whisper.whisper_full_n_tokens(c, i))]
             out.append((whisper.whisper_full_get_segment_t0(c, i) / 100, whisper.whisper_full_get_segment_t1(c, i) / 100,
-                        said.decode("utf-8", "replace") if isinstance(said, bytes) else said))
+                        said.decode("utf-8", "replace") if isinstance(said, bytes) else said,
+                        sum(sure) / len(sure) if sure else 0.0))
         return out
 
 
@@ -181,7 +152,7 @@ def transcribe(raw: bytes, rate: int, channels: int) -> list[tuple[float, float,
 class Ear(threading.Thread):
     """Слушает, пока нужен. position() → (секунда ролика, играет ли).
 
-    on_match(песня или None, секунда ролика, где началась запись, был ли ответ), on_words([(начало, текст)]), on_error(ошибка).
+    on_match(песня или None, секунда ролика, где началась запись, был ли ответ), on_words([(начало, текст, уверенность)]), on_error(ошибка).
     """
 
     def __init__(self, position, on_match, on_words, on_error):
@@ -257,4 +228,4 @@ class Ear(threading.Thread):
         whole = whole or parts
         self._done = start + whole[-1][1] if whole else end - 1.5
         if whole and not self._stopping.is_set():
-            self.on_words([(start + begin, said) for begin, _end, said in whole])
+            self.on_words([(start + begin, said, sure) for begin, _end, said, sure in whole])

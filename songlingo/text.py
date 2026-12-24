@@ -188,13 +188,13 @@ def heard_lines(said: str) -> list[tuple[float, str]]:
 SAME_SOUND = {"bout": "about", "'bout": "about", "cause": "because", "cuz": "because", "em": "them", "til": "until"}
 
 
-def _spoken(line: str) -> list[str]:
+def spoken(line: str) -> list[str]:
     return [SAME_SOUND.get(w, w) for w in words_of(line)]
 
 
 def find_line(lines: list[str], times: list[float], heard: str, near: float) -> int:
     """Номер строки текста, с которой начинается услышанное; -1, если не похоже ни на одну."""
-    said = _spoken(heard)
+    said = spoken(heard)
     if len(said) < 3:
         return -1
     best, score = -1, 0.72 if len(said) == 3 else 0.55  # короткое легко спутать
@@ -203,7 +203,7 @@ def find_line(lines: list[str], times: list[float], heard: str, near: float) -> 
             continue
         words: list[str] = []
         for follow in lines[i:]:
-            words += _spoken(follow)
+            words += spoken(follow)
             if len(words) > len(said):
                 break
         value = max(difflib.SequenceMatcher(None, said, words[:n], autojunk=False).ratio()

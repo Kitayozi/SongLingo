@@ -16,7 +16,7 @@ $jobs = foreach ($mode in 'onedir', 'onefile') {
         param($python, $root, $work, $mode)
         $out = & $python -m PyInstaller --noconfirm --windowed "--$mode" --name SongLingo --log-level WARN `
             --icon "$root\assets\logo.ico" --version-file "$root\tools\version.txt" --add-data "$root\assets;assets" `
-            --collect-submodules winrt --collect-binaries winrt --exclude-module tkinter `
+            --collect-submodules winrt --collect-binaries winrt --collect-binaries ctranslate2 --exclude-module tkinter `
             --distpath "$work\$mode\dist" --workpath "$work\$mode\work" --specpath "$work\$mode" "$root\main.py" 2>&1 |
             ForEach-Object { "$_" }
         if ($LASTEXITCODE) { throw "$mode failed: $($out | Select-Object -Last 5)" }

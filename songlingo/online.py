@@ -10,7 +10,8 @@ from pathlib import Path
 
 import requests
 
-from . import text
+from . import local, text
+from .models import TRANSLATOR
 from .store import HOME, Store
 
 LRCLIB = "https://lrclib.net/api"
@@ -23,7 +24,7 @@ MIX_SECONDS = 15 * 60  # ролик длиннее — это сборник, а
 YOUTUBE = "https://www.youtube.com/youtubei/v1/"
 
 http = requests.Session()
-http.headers["User-Agent"] = "SongLingo/1.1"
+http.headers["User-Agent"] = "SongLingo/1.2"
 
 
 # ---------- тексты песен ----------
@@ -301,7 +302,7 @@ def _google(query: str, *parts: str, source: str = "en", target: str = "ru") -> 
 def trouble(error: Exception) -> str:
     """Почему нет перевода — словами для человека."""
     if isinstance(error, TranslatorBusy):
-        return "Переводчики просят подождать: сегодня было слишком много запросов. Попробуй позже."
+        return "Переводчики просят подождать: слишком много запросов. Включи запасной переводчик в настройках, он работает без интернета."
     return "Перевод не загрузился. Проверь интернет."
 
 
@@ -317,7 +318,9 @@ def _mymemory(query: str) -> str:
 
 
 def backup_lines(lines: list[str]) -> list[str]:
-    """Черновой перевод через MyMemory, пока Google на паузе: не больше 500 байт за запрос."""
+    """Черновой перевод, пока Google на паузе: на самом компьютере, а без модели через MyMemory (до 500 байт за запрос)."""
+    if TRANSLATOR.ready():
+        return local.translate(lines)[0]
     unique = list(dict.fromkeys(s for s in lines if s))
     blocks: list[list[str]] = [[]]
     for s in unique:
@@ -330,6 +333,14 @@ def backup_lines(lines: list[str]) -> list[str]:
         if len(out) == len(block):  # склеенный кусок лучше пропустить, чем показать не под той строкой
             ru.update(zip(block, out))
     return [ru.get(s, "") for s in lines]
+
+
+def backup_words(lines: list[str], words: dict[str, int]) -> dict[str, str]:
+    """То же для слов песни. MyMemory переводит их сами по себе, поэтому спрашиваем только главные."""
+    if TRANSLATOR.ready():
+        return local.translate(lines, words)[1]
+    useful = [w for w in words if text.is_useful(w)][:60]
+    return {w: ru.lower() for w, ru in zip(useful, backup_lines(useful)) if ru}
 
 
 def _translate_block(block: list[str]) -> list[str]:
@@ -444,7 +455,7 @@ def lookup(store: Store, word: str) -> dict:
         try:
             card = parse_google_word(word, _google(word, "bd", "md", "ex"))
         except (requests.RequestException, ValueError):
-            card = parse_google_word(word, [[[_mymemory(word)]]])
+            card = parse_google_word(word, [[[backup_lines([word])[0]]]])
             card["draft"] = True  # бедная карточка: в кэш не кладём, потом спросим снова
         card["phonetic"], card["audio"] = phonetics.result()
     if not card.get("draft"):
@@ -466,7 +477,12 @@ def in_line(store: Store, word: str, line: str) -> str:
     """Что слово значит в этой строке."""
     key = f"line:{word}:{line}"
     if (hit := store.cached(key)) is None:
-        hit = text.marked(_translate_block([text.mark_word(line, word)])[0])
+        try:
+            hit = text.marked(_translate_block([text.mark_word(line, word)])[0])
+        except requests.RequestException:
+            if not TRANSLATOR.ready():
+                raise
+            return local.translate([line], {word: 0})[1].get(word, "")
         store.remember(key, hit)
     return hit
 

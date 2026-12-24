@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (
 from . import style, text
 from .core import Core, Song
 from .desktop import Hotkey, PlayerButtons, key_name, restyle, state_text
-from .ear import MODEL_MB
+from .models import SPEECH, TRANSLATOR
 from .parts import (
     ElideLabel, FlowWords, IconButton, SongWords, Toggle, WordCard, button, card_html, label,
 )
@@ -235,7 +235,9 @@ class LyricsPage(Page):
         hint.setSpacing(10)
         self.note = label("", 13, muted=True, wrap=True)
         self.note_listen = button("", core.finder.allow_words, chip=True)
+        self.note_translate = button("", core.offline_translator, chip=True)
         hint.addWidget(self.note, 1)
+        hint.addWidget(self.note_translate)
         hint.addWidget(self.note_listen)
 
         self.list = QWidget()
@@ -319,7 +321,10 @@ class LyricsPage(Page):
     def open_archive(self, song: Song) -> None:
         current = self.core.song
         self.archive = None if current and current.key == song.key else song
+        self.core.reading = self.archive
         self.refresh()
+        if self.archive and self.archive.state == "ready":
+            self.core.translate(self.archive)  # песню могли сохранить, пока переводчик молчал
 
     def refresh(self) -> None:
         core = self.core
@@ -332,8 +337,8 @@ class LyricsPage(Page):
         track = core.track if self.live() else None
         self.cover.setPixmap(style.rounded_cover(track.cover if track else b"", 72, 12))
         self.title.set_text(song.title if song else "Сейчас ничего не играет")
-        self.title_ru.set_text(song.title_ru or "" if song else "")
-        self.title_ru.setVisible(bool(song and song.title_ru))
+        self.title_ru.set_text(song.title_ru or song.title_draft if song else "")
+        self.title_ru.setVisible(bool(song and (song.title_ru or song.title_draft)))
         self.artist.set_text(song.artist if song else "Включи песню в Яндекс Музыке, на YouTube или в другом плеере")
         ready = bool(song and song.state == "ready")
         fav = bool(song and core.store.is_fav_song(song.key))
@@ -353,7 +358,7 @@ class LyricsPage(Page):
         self.words.show_song(song)
         self.side.setVisible(ready and song.english and not self.asking)
         self.sync.setVisible(bool(self.live() and song and song.times and not song.heard))
-        self._notes(song if ready and self.live() and not self.asking else None)
+        self._notes(song if ready and not self.asking else None)
 
         if self.asking or not ready:
             self.stack.setCurrentIndex(1)
@@ -385,24 +390,31 @@ class LyricsPage(Page):
 
     def _notes(self, song: Song | None) -> None:
         """Пояснение над текстом: откуда он и как подогнать его под музыку."""
-        said = ""
-        if song and song.heard:
-            said = "Записано на слух: возможны ошибки, строки появляются через несколько секунд."
+        said, live = "", self.live()
+        if not live:
+            pass
+        elif song and song.heard:
+            said = "Записано на слух: возможны ошибки, неразборчивое пропускается. Строки появляются через несколько секунд."
         elif song and song.guide:
             said = song.note or "Неизвестно, когда песня началась."
             if not song.times:
                 said += (" Слушаю, чтобы найти нужную строку." if self.core.finder.words_on() else
                          " Наведи на строку, которая звучит, и нажми на прицел.")
+        silent = bool(song and song.english and song.waiting and not any(song.ru))
+        if silent:
+            said += " Онлайн-переводчики просят подождать: русский текст появится, когда они ответят."
         self.hint.setVisible(bool(said))
         self.note.setText(said.strip())
-        self.note_listen.setVisible(bool(song and song.guide and not song.times and not self.core.finder.words_on()))
+        self.note_translate.setVisible(silent and not TRANSLATOR.ready())
+        self.note_listen.setVisible(bool(live and song and song.guide and not song.times and not self.core.finder.words_on()))
         self._model()
 
     def _model(self) -> None:
-        name = self.core.finder.words_label()
-        for b in (self.listen, self.note_listen):
-            b.setText(name)
-            b.setEnabled(self.core.finder.loading is None)
+        for b, model, name in ((self.listen, SPEECH, "Записывать слова на слух"),
+                               (self.note_listen, SPEECH, "Записывать слова на слух"),
+                               (self.note_translate, TRANSLATOR, "Переводить на компьютере")):
+            b.setText(model.label(name))
+            b.setEnabled(model.share is None)
 
     def _playlist(self) -> None:
         finder, menu = self.core.finder, QMenu(self)
@@ -1099,7 +1111,7 @@ class SettingsPage(Page):
         self.widget_toggle = self._toggle(widget_box, "Показывать виджет", "Сам не появляется: включи здесь, у часов или клавишами",
                                           "widget", core.widgetChanged)
         self.top_toggle = self._row(
-            widget_box, "Поверх всех окон", "Если выключить, виджет лежит на рабочем столе под окнами",
+            widget_box, "Поверх всех окон", "Если выключить, другие окна могут закрывать виджет",
             Toggle(store.get("widget_mode") == "top",
                    lambda on: self._set("widget_mode", "top" if on else "desktop", core.widgetChanged)))
         self._row(widget_box, "Показать или скрыть клавишами", "Работает в любой программе. Нажми, чтобы поменять",
@@ -1117,8 +1129,11 @@ class SettingsPage(Page):
         self._toggle(other_box, "Узнавать песни по звуку", "Для сборников и роликов без понятного названия. "
                      "Звук остаётся на компьютере, отправляется только его отпечаток", "by_sound")
         self.words_toggle = self._row(
-            other_box, "Записывать слова на слух", f"Если текста песни нет нигде. Один раз скачает {MODEL_MB} МБ",
+            other_box, "Записывать слова на слух", f"Если текста песни нет нигде. Один раз скачает {SPEECH.mb} МБ",
             Toggle(store.get("by_words"), self._by_words))
+        self.offline = button("", core.offline_translator, chip=True)
+        self._row(other_box, "Запасной переводчик", "Работает без интернета, когда онлайн-переводчик просит подождать",
+                  self.offline)
         core.modelChanged.connect(self.refresh)
         self._row(other_box, "Запускать вместе с Windows", "Сразу в трей, без окна",
                   Toggle(store.get("autostart"), core.set_autostart))
@@ -1142,6 +1157,8 @@ class SettingsPage(Page):
             toggle.setChecked(value)
             toggle.blockSignals(False)
             toggle.update()
+        self.offline.setText("Готов" if TRANSLATOR.ready() else TRANSLATOR.label("Включить"))
+        self.offline.setEnabled(TRANSLATOR.share is None and not TRANSLATOR.ready())
 
     def _set(self, key: str, value, signal=None) -> None:
         self.core.store.set(key, value)
@@ -1208,6 +1225,7 @@ class MainWindow(QWidget):
         self.setMinimumSize(860, 540)
         self.setFocusPolicy(Qt.StrongFocus)  # чтобы фокус не прыгал на первую кнопку
 
+        self._widget_shown = None
         self.lyrics = LyricsPage(core, card)
         self.pages: dict[str, Page] = {
             "now": self.lyrics, "words": WordsPage(core), "train": TrainPage(core),
@@ -1255,7 +1273,10 @@ class MainWindow(QWidget):
         core.songChanged.connect(self._refresh)
         core.wordsChanged.connect(self._refresh)
         core.widgetChanged.connect(self._refresh)
-        core.widgetChanged.connect(self._widget_state)
+        core.widgetChanged.connect(lambda: QTimer.singleShot(0, self._widget_state))  # сначала пусть сменится сам виджет
+        self._looking = QTimer(self, interval=700)  # виджет могли закрыть или открыть другие окна
+        self._looking.timeout.connect(lambda: self.isVisible() and self._widget_state())
+        self._looking.start()
         core.styleChanged.connect(self.apply_style)
         self.nav["now"].setChecked(True)
         self.setFocus()
@@ -1270,7 +1291,10 @@ class MainWindow(QWidget):
         self._refresh()
 
     def _widget_state(self) -> None:
-        on = self.core.store.get("widget")
+        on = self.core.store.get("widget") and self.core.widget_seen()
+        if self._widget_shown == (on, P.accent.name(), P.muted.name(), self.core.store.get("widget_key")):
+            return
+        self._widget_shown = (on, P.accent.name(), P.muted.name(), self.core.store.get("widget_key"))
         self.widget_button.setIcon(style.icon("widget", P.accent if on else P.muted))
         self.widget_button.setText("Скрыть виджет" if on else "Показать виджет")
         self.widget_button.setToolTip(key_name(self.core.store.get("widget_key")))

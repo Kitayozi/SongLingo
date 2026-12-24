@@ -7,12 +7,19 @@ from ctypes import wintypes
 
 from PySide6.QtCore import QAbstractNativeEventFilter, QPoint, Qt, QTimer
 from PySide6.QtGui import QCursor, QGuiApplication, QIcon, QPainter
-from PySide6.QtWidgets import QHBoxLayout, QLabel, QMenu, QSystemTrayIcon, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QApplication, QHBoxLayout, QLabel, QMenu, QSystemTrayIcon, QVBoxLayout, QWidget
 
 from . import style
 from .core import Core, Song
 from .parts import Card, ElideLabel, FlowWords, IconButton, SongWords, WordCard, button, label
 from .style import P
+
+USER = ctypes.WinDLL("user32")
+USER.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, *[ctypes.c_int] * 4, wintypes.UINT]
+USER.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+USER.WindowFromPoint.argtypes, USER.WindowFromPoint.restype = [wintypes.POINT], wintypes.HWND
+USER.GetAncestor.argtypes, USER.GetAncestor.restype = [wintypes.HWND, wintypes.UINT], wintypes.HWND
+TOPMOST, NOT_TOPMOST, NO_SIZE, NO_MOVE, NO_ACTIVATE, GA_ROOT = -1, -2, 1, 2, 0x10, 2
 
 STATE_TEXT = {
     "loading": "Ищу текст песни…",
@@ -76,7 +83,7 @@ class DesktopWidget(Card):
 
     def __init__(self, core: Core, card: WordCard, open_window):
         super().__init__(Qt.Tool, radius=18)
-        self.core, self.card = core, card
+        self.core, self.card, self.open_window = core, card, open_window
         self.setWindowTitle("SongLingo — виджет")
         self.setAttribute(Qt.WA_ShowWithoutActivating)
         self._moved = QTimer(self, interval=600, singleShot=True)
@@ -99,7 +106,7 @@ class DesktopWidget(Card):
         top.addLayout(names, 1)
         tools = QHBoxLayout()
         tools.setSpacing(0)
-        for b in (IconButton("expand", "Открыть SongLingo", open_window, 26, "muted"), self.pin, self.fold,
+        for b in (IconButton("expand", "Открыть в большом окне", self._expand, 26, "muted"), self.pin, self.fold,
                   IconButton("close", "Скрыть виджет", self.close_widget, 26, "muted")):
             tools.addWidget(b, 0, Qt.AlignTop)
         top.addLayout(tools)
@@ -137,6 +144,7 @@ class DesktopWidget(Card):
         core.wordsChanged.connect(self.refresh)
         core.styleChanged.connect(self.apply_style)
         core.widgetChanged.connect(self.apply_mode)
+        core.widget_seen = self.seen
         self.apply_style()
 
     # --- вид ---
@@ -151,7 +159,7 @@ class DesktopWidget(Card):
         self.ru.setStyleSheet(f"font-size: {round(15 * k)}px;")
         on_top = store.get("widget_mode") == "top"
         self.pin.set_icon("pin-on" if on_top else "pin", "accent" if on_top else "muted")
-        self.pin.setToolTip("Поверх всех окон. Нажми, чтобы убрать под окна" if on_top else "Держать поверх всех окон")
+        self.pin.setToolTip("Поверх всех окон. Нажми, чтобы открепить" if on_top else "Закрепить поверх всех окон")
         self.fold.set_icon("unfold" if compact else "minus")
         self.fold.setToolTip("Развернуть" if compact else "Свернуть в полоску")
         self.bottom.setVisible(not compact)
@@ -197,7 +205,7 @@ class DesktopWidget(Card):
             upcoming = next((i for i in range(index, len(song.lines)) if song.lines[i]), -1)
             self._text("♪", song.ru[upcoming] if upcoming >= 0 else "")
         else:
-            self._text(song.lines[index], song.ru[index])
+            self._text(song.lines[index], song.ru[index] or ("Перевод появится чуть позже…" if song.waiting else ""))
         on_line = 0 <= index and bool(song.lines[index])
         self.save.setEnabled(on_line)
         self.repeat.setEnabled(on_line and self.core.playback.can_seek)
@@ -232,16 +240,34 @@ class DesktopWidget(Card):
     # --- положение ---
     def apply_mode(self) -> None:
         store = self.core.store
-        flags = Qt.Tool | Qt.FramelessWindowHint | Qt.NoDropShadowWindowHint
-        flags |= Qt.WindowStaysOnTopHint if store.get("widget_mode") == "top" else Qt.WindowStaysOnBottomHint
-        if self.windowFlags() != flags:
-            self.setWindowFlags(flags)
         if not store.get("widget"):
             self.hide()
             return
         self.apply_style()
-        self._restore_position()
-        self.show()
+        if not self.isVisible():
+            self._restore_position()
+            self.show()
+        self._surface()
+
+    def _surface(self) -> None:
+        """Поднять над окнами. Незакреплённый потом ведёт себя как обычное окно: другие могут его закрыть."""
+        for after in (TOPMOST, NOT_TOPMOST)[:1 if self.core.store.get("widget_mode") == "top" else 2]:
+            USER.SetWindowPos(int(self.winId()), after, 0, 0, 0, 0, NO_SIZE | NO_MOVE | NO_ACTIVATE)
+
+    def seen(self) -> bool:
+        """Видит ли человек виджет, или его закрыли другие окна."""
+        if not self.isVisible():
+            return False
+        if self.core.store.get("widget_mode") == "top":
+            return True
+        rect, mine = wintypes.RECT(), int(self.winId())
+        USER.GetWindowRect(mine, ctypes.byref(rect))
+        popups = {int(w.winId()) for w in QApplication.topLevelWidgets() if w.isVisible() and w.windowType() == Qt.Popup}
+        hits = [USER.GetAncestor(USER.WindowFromPoint(wintypes.POINT(
+            rect.left + (rect.right - rect.left) * x // 6, rect.top + (rect.bottom - rect.top) * y // 4)), GA_ROOT)
+            for x in range(1, 6) for y in range(1, 4)]
+        hits = [h for h in hits if h not in popups]  # наше же меню над виджетом не считается
+        return not hits or hits.count(mine) * 2 >= len(hits)
 
     def _restore_position(self) -> None:
         saved = self.core.store.get("widget_pos")
@@ -268,7 +294,7 @@ class DesktopWidget(Card):
         store = self.core.store
         menu = QMenu(self)
         on_top = store.get("widget_mode") == "top"
-        menu.addAction("Убрать под окна" if on_top else "Держать поверх окон", self._pin)
+        menu.addAction("Открепить" if on_top else "Закрепить поверх окон", self._pin)
         menu.addAction("Развернуть" if store.get("widget_compact") else "Свернуть в полоску", self._fold)
         menu.addSeparator()
         menu.addAction(f"Скрыть виджет\t{key_name(store.get('widget_key'))}", self.close_widget)
@@ -283,6 +309,12 @@ class DesktopWidget(Card):
     def _fold(self) -> None:
         self.core.store.set("widget_compact", not self.core.store.get("widget_compact"))
         self.apply_style()
+
+    def _expand(self) -> None:
+        """То же самое, но в большом окне: виджет поверх него был бы лишним."""
+        self.core.store.set("widget", False)
+        self.core.widgetChanged.emit()
+        self.open_window()
 
     def close_widget(self) -> None:
         store = self.core.store
@@ -400,12 +432,12 @@ class Flyout(Card):
         track, song = self.core.track, self.core.song
         self.cover.setPixmap(style.rounded_cover(track.cover if track else b"", 52, 10))
         self.title.set_text(song.title if song else "Музыка не играет")
-        self.artist.set_text((song.title_ru or song.artist) if song else "Включи песню")
+        self.artist.set_text((song.title_ru or song.title_draft or song.artist) if song else "Включи песню")
         self.buttons.refresh()
         self.words.show_song(self.core.song)
         due = self.core.store.due_count()
         self.train.setText(f"Повторить слова: {due}" if due else "Тренировка")
-        self.toggle.role = "accent" if self.core.store.get("widget") else "muted"
+        self.toggle.role = "accent" if self.core.store.get("widget") and self.core.widget_seen() else "muted"
         self.toggle.setToolTip(f"Показать или скрыть виджет ({key_name(self.core.store.get('widget_key'))})")
         restyle(self)
         self.adjustSize()

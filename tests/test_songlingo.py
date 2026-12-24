@@ -9,7 +9,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from songlingo import ear, finder, media, online, text  # noqa: E402
+from songlingo import align, ear, finder, local, media, models, online, text  # noqa: E402
 from songlingo.desktop import key_name  # noqa: E402
 from songlingo.store import Store, next_review  # noqa: E402
 from songlingo.window import gap_line, same_answer  # noqa: E402
@@ -297,6 +297,10 @@ class FinderTest(unittest.TestCase):
         guide = finder.Finder(core)
         guide.open(self.TRACK)
         guide._matched(None, 10.0, False)
+        self.assertEqual((guide._misses, core.song.state), (0, "loading"))  # один отказ ничего не значит
+        self.assertLess(guide._next, time.monotonic() + 10)
+        for _ in range(2):
+            guide._matched(None, 10.0, False)
         self.assertEqual((guide._misses, core.song.state), (0, "missing"))
         self.assertGreater(guide._next, time.monotonic() + 50)
         guide.follow(5.0)
@@ -309,8 +313,8 @@ class FinderTest(unittest.TestCase):
         guide.open(self.TRACK)
         guide._write_down(core.song)
         with mock.patch.object(guide, "_translate"):
-            guide._heard([(5.0, "I wait for the morning"), (8.0, "[Music]")])
-            guide._heard([(4.0, "old line again"), (12.0, "and the harbor sleeps")])
+            guide._heard([(5.0, "I wait for the morning", .9), (8.0, "[Music]", .9), (9.0, "gravel moon and seventy", .4)])
+            guide._heard([(4.0, "old line again", .9), (12.0, "and the harbor sleeps", .9)])
         self.assertEqual(core.song.lines, ["I wait for the morning", "and the harbor sleeps"])
         self.assertEqual((core.song.state, core.song.times, len(core.song.ru)), ("ready", [5.0, 12.0], 2))
 
@@ -323,8 +327,8 @@ class FinderTest(unittest.TestCase):
         core.retry_later = lambda s: setattr(s, "waiting", True)
         core.background = lambda fn, done=None, failed=None: (asked.append(1), failed(online.TranslatorBusy()))
         with mock.patch.object(guide, "_guess"):
-            guide._heard([(5.0, "I wait for the morning")])
-            guide._heard([(12.0, "and the harbor sleeps")])  # на паузе новых запросов нет
+            guide._heard([(5.0, "I wait for the morning", .9)])
+            guide._heard([(12.0, "and the harbor sleeps", .9)])  # на паузе новых запросов нет
         self.assertEqual((len(asked), song.waiting, song.ru), (1, True, ["", ""]))
         song.waiting = False
         core.background = lambda fn, done=None, failed=None: done(fn())
@@ -339,16 +343,48 @@ class FinderTest(unittest.TestCase):
         guide.open(self.TRACK)
         song = core.song
         song.state, song.lines, song.guide = "ready", ["the harbor is quiet tonight", "I wait for the morning light"], [10.0, 20.0]
-        guide._heard([(26.0, "I wait for the morning light")])
+        guide._heard([(26.0, "I wait for the morning light", .9)])
         self.assertEqual((song.times, song.offset), ([10.0, 20.0], -6.0))
+
+    def test_one_repeated_line_does_not_throw_the_text_far_away(self):
+        lines = ["the harbor is quiet tonight", "we run until the morning comes", "paper boats are on the water",
+                 "we run until the morning comes", "nobody knows where they are going", "leave the lights on for the sailors"]
+        fit = align.Aligner(lines, [10.0, 20.0, 30.0, 60.0, 70.0, 76.0])
+        fit.hear([(12.0, "the harbor is quiet tonight"), (22.0, "we run until the morning")])
+        self.assertAlmostEqual(fit.offset, -2.0)
+        self.assertFalse(fit.hear([(24.0, "until the morning comes")]))      # припев есть и дальше, но мы здесь
+        self.assertTrue(fit.hear([(33.0, "nobody knows where they are going"), (39.0, "leave the lights on for the sailors")]))
+        self.assertAlmostEqual(fit.offset, 37.0)                                 # кусок вырезан: согласны две фразы
 
     def test_broken_model_file_is_not_kept(self):
         answer = mock.MagicMock()
         answer.__enter__.return_value = SimpleNamespace(raise_for_status=lambda: None, headers={}, iter_content=lambda _n: [b"junk"])
-        with tempfile.TemporaryDirectory() as folder, mock.patch.object(ear, "MODEL", Path(folder) / "m.bin"), \
-                mock.patch.object(online.http, "get", return_value=answer):
-            self.assertRaises(ValueError, ear.fetch_model, lambda _s: None)
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(models.requests, "get", return_value=answer):
+            model = models.Model("", 1, {"m.bin": ("https://example.com/m.bin", "0" * 64)})
+            model.folder = Path(folder)
+            self.assertRaises(ValueError, model.fetch, lambda _s: None)
             self.assertEqual(list(Path(folder).iterdir()), [])
+            self.assertFalse(model.ready())
+            self.assertEqual(model.label("Включить"), "Включить (скачать 1 МБ)")
+
+
+class LocalTranslatorTest(unittest.TestCase):
+    def test_word_takes_its_meaning_from_the_line(self):
+        def run(lines):
+            known = {"Do you have the guts": ("У тебя есть смелость?", ["Do", "you", "have", "the", "guts"],
+                                              [("У", .7), ("тебя", .8), ("есть", .7), ("есть", .3), ("смелость?", .9)]),
+                     "the": ("The", [], []), "do": ("делать", [], [])}
+            return [known[s] for s in lines]
+        with mock.patch.object(local, "_run", run):
+            ru, words = local.translate(["Do you have the guts", ""], {"do": 0, "the": 0, "guts": 0})
+        self.assertEqual(ru, ["У тебя есть смелость?", ""])
+        self.assertEqual(words, {"do": "у", "guts": "смелость"})  # у артикля перевода нет
+
+    def test_song_spelling_is_made_plain(self):
+        self.assertEqual(local._simple("I AIN'T DONE"), "I ain't done")
+        self.assertEqual(local._simple("Singin’ 'bout the rain"), "Singing about the rain")
+        self.assertEqual(local._word_at("Oh, (hold me) tight", "hold"), 1)
+        self.assertEqual(local._groups(["▁Pa", "per", "▁moon", "</s>"]), [[0, 1], [2]])
 
 
 class StoreTest(unittest.TestCase):

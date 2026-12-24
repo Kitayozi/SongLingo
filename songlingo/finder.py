@@ -7,11 +7,16 @@ from __future__ import annotations
 
 import time
 
+import requests
+
 from . import online, text
-from .ear import MODEL_MB, Ear, fetch_model, has_model
+from .align import Aligner
+from .ear import Ear
 from .media import Track
+from .models import SPEECH
 
 UNKNOWN = "Песню узнать не удалось"
+CLEAR = 0.6  # ниже этой уверенности модель чаще выдумывает, чем слышит
 TRIES = 4  # столько отпечатков подряд должны остаться без ответа
 
 
@@ -21,7 +26,6 @@ class Finder:
         self.track: Track | None = None
         self.tracks: list[dict] = []   # песни ролика: start, end, artist, title
         self.item = -1
-        self.loading: float | None = None  # доля скачанной модели
         self._ear: Ear | None = None
         self._reset()
 
@@ -30,13 +34,14 @@ class Finder:
         self.track, self.tracks, self.item = None, [], -1
         self.by_print = False    # следим за сменой песен по отпечатку
         self.wanted = False      # человек сам попросил записывать слова
-        self._misses = 0
+        self._misses = self._refused = 0
         self._next: float | None = None  # когда снова узнавать песню
         self._rest = 0.0         # до этого времени слова не нужны: текст уже подогнан
         self._told = self._broken = False
         self._kept: dict[str, object] = {}  # записанное на слух, пока ролик открыт
         self._foreign = 0
         self._searched = ""
+        self._fit: tuple[object, Aligner] | None = None  # песня и подгонка её текста
         self._ended = None       # песня, о конце которой уже знаем
         self._was = (0.0, 0.0)   # секунда ролика и когда это было: чтобы заметить перемотку
 
@@ -137,7 +142,7 @@ class Finder:
 
     # --- слух ---
     def words_on(self) -> bool:
-        return self.core.store.get("by_words") and has_model() and (self.wanted or online.is_mix(self.track))
+        return self.core.store.get("by_words") and SPEECH.ready() and (self.wanted or online.is_mix(self.track))
 
     def _listen(self) -> None:
         """Включить или выключить слух по тому, что сейчас нужно."""
@@ -191,11 +196,16 @@ class Finder:
 
     def _matched(self, match: dict | None, began: float, answered: bool = True) -> None:
         core, song, now = self.core, self.core.song, time.monotonic()
-        if not answered:  # сервис просит подождать или нет сети
+        if not answered:  # сервис отказал или нет сети: сначала повторяем скоро, потом раз в минуту
+            self._refused += 1
+            if self._refused < 3:
+                self._next = now + 5
+                return
             self._next = now + 60
             if song.stage and not song.heard:
                 self._no_text(song)
             return
+        self._refused = 0
         if match:
             self._misses = 0
             start = began - match["offset"]
@@ -262,42 +272,20 @@ class Finder:
         core.store.set("by_words", True)
         self.wanted, self._foreign, self._broken, self._rest = True, 0, False, 0.0
         self.track = self.track or core.track  # Яндекс Музыка и другие плееры сюда сами не попадают
-        if has_model():
+
+        def ready() -> None:
             self._listen()
             core.songChanged.emit()
-            return
-        if self.loading is not None:
-            return
-        self.loading = 0.0
+        SPEECH.get(core, ready, lambda: core.store.set("by_words", False))
 
-        def progress(share: float) -> None:
-            if share - (self.loading or 0) >= 0.01:
-                self.loading = share
-                core.in_main(core.modelChanged.emit)
-
-        def ended(_=None) -> None:
-            self.loading = None
-            core.modelChanged.emit()
-            self._listen()
-
-        def failed(error) -> None:
-            core.store.set("by_words", False)
-            ended()
-            core.notify.emit("Модель не скачалась", "Проверь интернет и место на диске, потом нажми ещё раз.")
-        core.background(lambda: fetch_model(progress), ended, failed)
-        core.modelChanged.emit()
-
-    def words_label(self) -> str:
-        if self.loading is not None:
-            return f"Скачиваю: {round(self.loading * 100)}%"
-        return "Записывать слова на слух" + ("" if has_model() else f" (скачать {MODEL_MB} МБ)")
-
-    def _heard(self, parts: list[tuple[float, str]]) -> None:
+    def _heard(self, parts: list[tuple[float, str, float]]) -> None:
         song = self.core.song
         lines = []
-        for begin, said in parts:
+        for begin, said, sure in parts:
             if text.is_foreign_mark(said):
                 self._foreign += 1
+            if sure < CLEAR and not song.guide:
+                continue  # лучше пропустить строку, чем записать бессмыслицу
             lines += [(begin + shift, line) for shift, line in text.heard_lines(said)]
         if self._foreign >= 2 and not song.lines:
             song.state, song.heard = "missing", False
@@ -312,22 +300,22 @@ class Finder:
             self._append(song, lines)
 
     def _align(self, song, heard: list[tuple[float, str]]) -> None:
-        """Найти услышанную строку в тексте и сдвинуть весь текст под неё."""
-        for at, line in reversed(heard):
-            here = at - song.start
-            i = text.find_line(song.lines, song.guide, line, here + song.offset)
-            if i < 0:
-                continue
-            offset = song.guide[i] - here
-            fresh = song.times is None
-            if fresh or abs(offset - song.offset) > 0.6:
-                song.times, song.offset = song.guide, offset
-            else:  # совпало второй раз; но ремиксы вырезают куски, поэтому скоро сверимся снова
-                self._rest = time.monotonic() + 6
-            if fresh:
-                self.core.songChanged.emit()
-            self.core.refresh_line()
+        """Подогнать текст оригинала под услышанное."""
+        if not self._fit or self._fit[0] is not song:
+            self._fit = song, Aligner(song.lines, song.guide, song.offset)
+        fit, fresh = self._fit[1], song.times is None
+        if not fresh and abs(fit.offset - song.offset) > 0.01:
+            fit.forget(song.offset)  # человек сам подвинул текст
+        moved = fit.hear([(at - song.start, line) for at, line in heard])
+        if not fit.fitted:
             return
+        if moved or fresh:
+            song.times, song.offset = song.guide, fit.offset
+        else:  # совпало снова; но ремиксы вырезают куски, поэтому скоро сверимся ещё раз
+            self._rest = time.monotonic() + 6
+        if fresh:
+            self.core.songChanged.emit()
+        self.core.refresh_line()
 
     def _append(self, song, heard: list[tuple[float, str]]) -> None:
         after = song.times[-1] if song.times else float("-inf")
@@ -362,10 +350,8 @@ class Finder:
         def work() -> tuple[list[str], dict[str, str]]:
             try:
                 return online.translate_heard(lines[first:], lines, words)
-            except online.TranslatorBusy:
-                useful = [w for w in words if text.is_useful(w)]
-                ru = online.backup_lines(lines[first:] + useful)
-                return ru[:end - first], {w: s.lower() for w, s in zip(useful, ru[end - first:]) if s}
+            except requests.RequestException:
+                return online.backup_lines(lines[first:]), online.backup_words(lines, words)
 
         def done(result) -> None:
             song.ru[first:end] = result[0]

@@ -15,6 +15,7 @@ from PySide6.QtCore import QObject, QRunnable, QThreadPool, QTimer, Signal, Slot
 from . import online, text
 from .finder import Finder
 from .media import DemoMedia, Playback, SystemMedia, Track
+from .models import TRANSLATOR
 from .store import Store
 
 FROZEN = bool(getattr(sys, "frozen", False))  # собранный exe, а не исходники
@@ -90,6 +91,7 @@ class Song:
     draft: bool = False      # строки пока от запасного переводчика
     words_draft: bool = False  # и слова тоже
     waiting: bool = False    # ждём, когда переводчик снова ответит
+    title_draft: str = ""    # перевод названия, пока Google не ответил
     title_ru: str | None = None                             # None — ещё не переводили
     words: dict[str, int] = field(default_factory=dict)     # все слова: номер строки
     words_ru: dict[str, str] = field(default_factory=dict)  # перевод слова именно в этой строке
@@ -127,14 +129,15 @@ class Core(QObject):
     wordsChanged = Signal()       # изменился словарь
     notify = Signal(str, str)     # подсказка у часов: заголовок, текст
     styleChanged = Signal()       # тема, размер, цвет обложки
-    widgetChanged = Signal()      # показать/скрыть/перезакрепить виджет
-    modelChanged = Signal()       # скачивается или скачалась модель распознавания слов
+    widgetChanged = Signal()      # показать/скрыть/закрепить виджет
+    modelChanged = Signal()       # скачивается или скачалась модель
 
     def __init__(self, demo: bool = False):
         super().__init__()
         self.store = Store()
         self.track: Track | None = None
         self.song: Song | None = None
+        self.reading: Song | None = None  # песня, открытая из архива
         self.playback = Playback()
         self.line = -1
         self._paused_for_word = False
@@ -146,6 +149,7 @@ class Core(QObject):
         self._clock.timeout.connect(self._on_clock)
         self._last_tick = 0.0
 
+        self.widget_seen = lambda: True  # видно ли виджет на экране на самом деле
         self.watched = lambda: True  # видит ли человек окно или виджет: без этого не слушаем
         self.finder = Finder(self)
         self.demo = demo
@@ -375,8 +379,15 @@ class Core(QObject):
                 self.background(lambda: online.backup_lines(song.lines), draft_ready)
             self.retry_later(song)
 
-        def failed(_error) -> None:
+        def title_failed(_error) -> None:
+            if TRANSLATOR.ready():
+                self.background(lambda: online.backup_lines([song.title])[0], title_draft)
             self.retry_later(song)
+
+        def title_draft(ru: str) -> None:
+            if song.title_ru is None and text.plain(ru) != text.plain(song.title):
+                song.title_draft = ru
+                self.songChanged.emit()
 
         def words_ready(ru: dict[str, str]) -> None:
             song.words_draft = False
@@ -390,16 +401,28 @@ class Core(QObject):
         def words_failed(error) -> None:
             if not song.words_ru:
                 song.words_draft = True
-                words = song.useful_words()[:60]
-                self.background(lambda: dict(zip(words, online.backup_lines(words))), words_draft)
+                self.background(lambda: online.backup_words(song.lines, song.words), words_draft)
             self.retry_later(song)
 
         if song.draft or not any(song.ru):
             self.background(lambda: online.translate_lines(song.lines), lines_ready, lines_failed)
         if song.title_ru is None:
-            self.background(lambda: online.translate_title(song.title), lambda ru: keep("title_ru", ru), failed)
+            self.background(lambda: online.translate_title(song.title), lambda ru: keep("title_ru", ru), title_failed)
         if song.words_draft or not song.words_ru:
             self.background(lambda: online.translate_words(song.lines, song.words), words_ready, words_failed)
+
+    def translate(self, song: Song) -> None:
+        """Перевести то, что осталось без перевода."""
+        self.finder.catch_up(song) if song.heard else self._translate(song)
+        self.songChanged.emit()
+
+    def offline_translator(self) -> None:
+        """Человек согласился держать запасной переводчик на компьютере; при первом разе скачиваем его."""
+        def ready() -> None:
+            for song in {id(s): s for s in (self.song, self.reading) if s and s.state == "ready"}.values():
+                song.waiting = False
+                self.translate(song)
+        TRANSLATOR.get(self, ready)
 
     def retry_later(self, song: Song) -> None:
         """Перевод не пришёл: сказать об этом и повторить самим, один раз на все отказы песни."""
@@ -409,9 +432,8 @@ class Core(QObject):
 
         def again() -> None:
             song.waiting = False
-            if song is self.song:
-                self.finder.catch_up(song) if song.heard else self._translate(song)
-                self.songChanged.emit()
+            if song in (self.song, self.reading):
+                self.translate(song)
         QTimer.singleShot(round(max(online.translator_pause(), 20) * 1000) + 1000, again)
         self.songChanged.emit()
 
@@ -474,7 +496,8 @@ class Core(QObject):
         return added
 
     def toggle_widget(self) -> None:
-        self.store.set("widget", not self.store.get("widget"))
+        """Виджет, закрытый другими окнами, для человека не показан: тогда не прячем, а поднимаем."""
+        self.store.set("widget", not (self.store.get("widget") and self.widget_seen()))
         self.widgetChanged.emit()
 
     def set_fav(self, table: str, row_id, fav: bool) -> None:
