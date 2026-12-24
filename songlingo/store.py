@@ -38,6 +38,7 @@ DEFAULTS = {
     "view": "text", "words_view": "useful", "show_sound": True,
     "check_updates": True, "updates_at": 0.0,
     "by_sound": True, "by_words": False,  # узнавать песни по отпечатку; записывать слова на слух
+    "clips": False, "train_song": "", "train_days": {},  # запись строк; песня для тренировки: "" — все, "now" — играет
     "any_player": True, "pause_on_word": True, "autostart": False,
 }
 

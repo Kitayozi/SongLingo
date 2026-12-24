@@ -511,26 +511,71 @@ def in_line(store: Store, word: str, line: str, lang: str = "en") -> str:
 
 # ---------- произношение ----------
 
-def speak(phrase: str, audio: str = "", lang: str = "en") -> None:
-    """Скачать mp3 (один раз) и проиграть средствами Windows. Вызывать в фоне."""
+_speech = 0  # номер последней просьбы произнести: прежняя, увидев новый, замолкает
+
+
+def hush() -> None:
+    """Прервать диктора."""
+    global _speech
+    _speech += 1
+
+
+def _windows_voice(phrase: str, lang: str, slow: bool, turn: int) -> bool:
+    """Голос, который уже есть в Windows. False, если для этого языка его нет."""
+    code = {"en": "409", "de": "407", "fr": "40C", "es": "C0A", "it": "410", "ja": "411", "ko": "412", "zh": "804"}.get(lang)
+    if not code:
+        return False
+    import comtypes.client
+    comtypes.CoInitialize()
+    try:
+        voice = comtypes.client.CreateObject("SAPI.SpVoice", dynamic=True)
+        found = voice.GetVoices(f"Language={code}")
+        if not found.Count:
+            return False
+        voice.Voice, voice.Rate = found.Item(0), -5 if slow else -1
+        voice.Speak(phrase, 1)  # не ждать конца
+        while not voice.WaitUntilDone(50):
+            if turn != _speech:
+                voice.Speak("", 3)  # забыть недосказанное
+        return True
+    except (OSError, comtypes.COMError, AttributeError) as error:
+        print(f"[songlingo] голос Windows: {error}")
+        return False
+    finally:
+        voice = found = None
+        comtypes.CoUninitialize()
+
+
+def speak(phrase: str, audio: str = "", lang: str = "en", slow: bool = False) -> None:
+    """Произнести: mp3 из сети (скачивается один раз), а без неё голосом Windows. Вызывать в фоне."""
+    hush()
+    turn = _speech
     name = re.sub(r"[^a-z0-9]+", "-", phrase.lower())[:60].strip("-")
     if lang != "en" or len(phrase) > 60:  # иначе разные фразы попали бы в один файл
         name = f"{lang}-{hashlib.sha256(phrase.encode()).hexdigest()[:20]}"
-    path: Path = HOME / "audio" / f"{name}.mp3"
+    path: Path = HOME / "audio" / f"{name}{'-slow' if slow else ''}.mp3"
     if not path.exists():
-        r = None
-        if audio:
-            r = http.get(audio, timeout=8)
-        if r is None or not r.ok:
-            r = http.get(TTS, timeout=10, params={"ie": "UTF-8", "client": "tw-ob", "tl": "en" if lang == "auto" else lang, "q": phrase[:200]})
-        r.raise_for_status()
+        try:
+            r = http.get(audio, timeout=8) if audio and not slow else None
+            if r is None or not r.ok:
+                r = http.get(TTS, timeout=10, params={"ie": "UTF-8", "client": "tw-ob", "tl": "en" if lang == "auto" else lang,
+                                                      "q": phrase[:200], "ttsspeed": "0.24" if slow else "1"})
+            r.raise_for_status()
+        except requests.RequestException:
+            if not _windows_voice(phrase, lang, slow, turn):
+                raise
+            return
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(r.content)
-    mci = ctypes.windll.winmm.mciSendStringW
-    mci("close songlingo", None, 0, None)
-    if mci(f'open "{path}" type mpegvideo alias songlingo', None, 0, None) == 0:
-        mci("play songlingo wait", None, 0, None)
-        mci("close songlingo", None, 0, None)
+    if turn != _speech:
+        return  # пока скачивали, попросили другое
+    mci, name = ctypes.windll.winmm.mciSendStringW, f"songlingo{turn}"
+    if mci(f'open "{path}" type mpegvideo alias {name}', None, 0, None) == 0:
+        mci(f"play {name}", None, 0, None)
+        mode = ctypes.create_unicode_buffer(32)
+        while turn == _speech and mci(f"status {name} mode", mode, 32, None) == 0 and mode.value == "playing":
+            time.sleep(0.05)
+        mci(f"close {name}", None, 0, None)
 
 
 # ---------- новые версии ----------

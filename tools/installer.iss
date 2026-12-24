@@ -1,5 +1,5 @@
 ﻿; Установщик SongLingo. Запускается из build.ps1. Права администратора не нужны.
-#define Version "1.3.0"
+#define Version "1.4.0"
 
 [Setup]
 AppId={{6B0B8C52-6C1B-4C3E-9B1B-5F2C1C9A7E10}

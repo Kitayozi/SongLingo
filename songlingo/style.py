@@ -163,6 +163,14 @@ def sheet() -> str:
     QPushButton[primary="true"]:disabled {{ background: {r}; color: {m}; }}
     QPushButton[state="right"] {{ background: {mix(P.raised, QColor("#3FBF7F"), 0.55).name()}; }}
     QPushButton[state="wrong"] {{ background: {mix(P.raised, QColor("#E5484D"), 0.55).name()}; }}
+    QPushButton[state="right"]:disabled, QPushButton[state="wrong"]:disabled {{ color: {t}; }}
+    QPushButton[state="picked"] {{ border: 1px solid {a}; padding: 8px 15px; }}
+    QPushButton[used="true"] {{ background: transparent; color: {r}; }}
+    QPushButton[mode="true"] {{ background: {s}; border-radius: 14px; }}
+    QPushButton[mode="true"]:hover {{ background: {r}; }}
+    QPushButton[mode="true"]:focus {{ border: 1px solid {a}; }}
+    QPushButton[mode="true"] QLabel:disabled {{ color: {m}; }}
+    #slot {{ background: {b}; border-radius: 12px; }}
     QPushButton[nav="true"] {{ background: transparent; text-align: left; padding: 10px 12px; color: {m}; }}
     QPushButton[nav="true"]:hover {{ background: {rgba(P.text, .06)}; color: {t}; }}
     QPushButton[nav="true"]:checked {{ background: {r}; color: {t}; font-weight: 600; }}

@@ -23,7 +23,7 @@ QT = QApplication.instance() or QApplication(["test", "--demo"])
 QT.setQuitOnLastWindowClosed(False)
 
 import main  # noqa: E402
-from songlingo import desktop, langs, online  # noqa: E402
+from songlingo import desktop, drills, langs, online  # noqa: E402
 from songlingo.core import DEMO_LYRICS, Song  # noqa: E402
 from songlingo.media import Playback, Track  # noqa: E402
 from songlingo.parts import ElideLabel  # noqa: E402
@@ -84,6 +84,11 @@ class ModesTest(unittest.TestCase):
         cls.core.store.add_word("lantern", "lanterns", "фонарь", {"translation": "фонарь"}, "Paper lanterns", "Фонарики", "A — B")
         cls.core.store.add_word("사랑해", "사랑해", "люблю", {"translation": "люблю", "lang": "ko"}, "나는 너를 사랑해", "Я тебя люблю", "A — B")
         cls.core.store.add_phrase("Paper lanterns", "Фонарики", "A — B")
+        for code in ("en", "ko", "ja", "zh"):
+            cls.core.store.save_song(code, "Очень длинное имя исполнителя и его друзья", f"Paper Lanterns Over The Restless Harbor {code}", 200.0, {
+                "lines": TEXTS[code], "times": [i * 4.0 for i in range(len(TEXTS[code]))], "lang": code,
+                "ru": [f"Перевод строки номер {i} на русский язык" if s else "" for i, s in enumerate(TEXTS[code])],
+                "words_ru": {w: f"перевод {i}" for i, w in enumerate(langs.song_words(TEXTS[code], code))}})
 
     @classmethod
     def tearDownClass(cls):
@@ -191,6 +196,124 @@ class ModesTest(unittest.TestCase):
                 self.assertIn("Верно" if right else "Не угадал", focus.words.text())
             self.assertEqual(list(focus.answers.values()), [True, False])
             self.check(self.window, f"answers {kind}")
+
+    def drill(self, kind: str, song: str = ""):
+        """Начать упражнение; задания готовятся сразу, без ожидания."""
+        page = self.window.pages["train"]
+        self.core.store.set("train_song", song)
+        self.window.open_page("train")
+        page.home()
+        with mock.patch.object(self.core, "background", lambda fn, done=None, failed=None: done(fn())):
+            page.start(kind)
+        self.settle()
+        return page.drill
+
+    def answer(self, drill, right: bool):
+        """Ответить на задание так, как это делает человек."""
+        task = drill.task
+        if task.kind in ("hear", "meaning"):
+            drill.option_buttons[next(i for i, o in enumerate(task.options) if (o == task.right) is right)].click()
+        elif task.kind == "write":
+            drill.input.setText(task.right if right else "nonsense")
+            drill._main_action()
+        elif task.kind == "build":
+            left = list(enumerate(task.options))
+            for w in task.right.split() if right else [task.options[0]]:
+                n = next(i for i, o in left if o == w)
+                left = [(i, o) for i, o in left if i != n]
+                drill._tile(n)
+            drill._main_action()
+        else:
+            texts = [b.text() for b in drill.option_buttons]
+            if not right:
+                word = task.pairs[0][0]
+                drill._pair(texts.index(word))
+                drill._pair(texts.index(task.pairs[1][1]))
+            for word, ru in task.pairs:
+                drill._pair(texts.index(ru))
+                drill._pair(texts.index(word))
+
+    def test_every_drill(self):
+        for width in (860, 1100):
+            self.window.resize(width, 640)
+            for song in ("en", "ko", "ja", "zh"):
+                for kind in (*drills.KINDS, "mix"):
+                    drill = self.drill(kind, song)
+                    where = f"drill {song} {kind} {width}"
+                    if not drill.task:
+                        self.assertNotEqual(song, "en", where)
+                        self.check(self.window, where + " пусто")
+                        continue
+                    self.check(self.window, where)
+                    first, total = drill.task, drill.total
+                    self.answer(drill, False)
+                    self.assertEqual((drill.state, drill.right), ("told", 0), where)
+                    self.check(self.window, where + " wrong")
+                    drill._next()
+                    steps = 0
+                    while drill.state != "result":
+                        self.assertLess(steps := steps + 1, 40, where)
+                        self.settle()
+                        self.answer(drill, True)
+                        self.assertEqual(drill.state, "told", (where, drill.task))
+                        if steps == 1:
+                            self.check(self.window, where + " right")
+                        drill._next()
+                    self.assertEqual((drill.right, drill.total), (total - 1, total), where)
+                    self.assertTrue(first.again)
+                    self.check(self.window, where + " result")
+        self.window.pages["train"].home()
+
+    def test_drill_from_the_keyboard(self):
+        drill = self.drill("hear", "en")
+        with mock.patch.object(self.core, "play_moment", return_value="clip") as play:
+            def press(key):
+                QT.sendEvent(drill, QKeyEvent(QEvent.KeyPress, key, Qt.NoModifier))
+            press(Qt.Key_Space)
+            self.assertEqual(play.call_count, 1)
+            right = drill.task.options.index(drill.task.right)
+            press(Qt.Key(int(Qt.Key_1) + right))
+            self.assertEqual((drill.state, drill.right), ("told", 1))
+            press(Qt.Key_Return)
+            self.assertEqual(drill.state, "ask")
+            drill._skip()
+            self.assertEqual((drill.state, drill.right), ("told", 1))
+            press(Qt.Key_Escape)
+        self.assertEqual(self.window.pages["train"].stack.currentIndex(), 0)
+
+    def test_tiles_can_be_taken_back(self):
+        drill = self.drill("build", "en")
+        drill._tile(2)
+        drill._tile(0)
+        self.assertEqual(drill.chosen, [2, 0])
+        drill._tile(2)
+        self.assertEqual(drill.chosen, [0])
+        QT.sendEvent(drill, QKeyEvent(QEvent.KeyPress, Qt.Key_Backspace, Qt.NoModifier))
+        self.assertEqual((drill.chosen, drill.main.isEnabled()), ([], False))
+        self.window.pages["train"].home()
+
+    def test_training_without_songs(self):
+        page = self.window.pages["train"]
+        with mock.patch.object(self.core.store, "songs", lambda *_: []):
+            self.window.open_page("train")
+            page.home()
+            self.check(self.window, "train empty")
+            self.assertFalse(page.go.isEnabled())
+            self.assertFalse(any(m.isEnabled() for m in page.modes.values()))
+        page.home()
+        self.assertTrue(page.go.isEnabled())
+
+    def test_word_review(self):
+        page = self.window.pages["train"]
+        self.window.open_page("train")
+        page._review()
+        for _ in range(10):
+            self.check(self.window, f"review {page.review.kind}")
+            if page.review.kind == "result":
+                break
+            page.review.main.click() if page.review.main.isVisible() else page.review.good.click()
+        self.assertEqual(page.review.kind, "result")
+        page.home()
 
     def test_hidden_word_does_not_show_in_the_line(self):
         for kind in ("en", "ko", "ja", "zh"):

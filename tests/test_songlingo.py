@@ -18,7 +18,7 @@ from songlingo.core import Core  # noqa: E402
 from songlingo import VERSION  # noqa: E402
 from songlingo.desktop import SERVICE_KEYS, key_name  # noqa: E402
 from songlingo.store import Store, next_review  # noqa: E402
-from songlingo.window import gap_line, same_answer  # noqa: E402
+from songlingo.train import gap_line, same_answer  # noqa: E402
 
 
 class TextTest(unittest.TestCase):

@@ -13,6 +13,8 @@ import requests
 from PySide6.QtCore import QObject, QRunnable, QThreadPool, QTimer, Signal, Slot
 
 from . import langs, online, text
+from .clips import PAD, Catcher, Clips
+from .drills import Moment, best, moments
 from .finder import Finder
 from .media import DemoMedia, Playback, SystemMedia, Track, is_yandex
 from .models import PACKS, Pack
@@ -141,6 +143,7 @@ class Core(QObject):
     widgetChanged = Signal()      # показать/скрыть/закрепить виджет
     modelChanged = Signal()       # скачивается или скачалась модель
     updateFound = Signal()        # на GitHub есть версия новее
+    clipsChanged = Signal()       # записалась строка песни
 
     def __init__(self, demo: bool = False):
         super().__init__()
@@ -157,6 +160,13 @@ class Core(QObject):
         self._shuffling = False
         self.volume = DemoVolume() if demo else Volume()
         self.newer = ""  # номер новой версии, если она вышла
+        self.clips = Clips()
+        self._catcher: Catcher | None = None
+        self._plan: tuple[object, list] = (None, [])  # какие строки этой песни записывать
+        self._moment: tuple[float, float, float, Moment] | None = None  # играем кусок песни: начало, конец, когда начали, строка
+        self._moved = False  # перематывали ли песню ради тренировки
+        self._voice = 0.0  # до какого времени звучит диктор
+        self._before: tuple[str, float, bool] | None = None  # что играло до тренировки: песня, секунда, играла ли
         self._main = _Main()
         self._pool = QThreadPool()
         self._pool.setMaxThreadCount(4)
@@ -178,6 +188,7 @@ class Core(QObject):
 
     def start(self) -> None:
         self.media.start()
+        self.catch()
         if not self.demo:
             self.background(self.store.backup)
             if self.store.get("check_updates") and time.time() - self.store.get("updates_at") > DAY:
@@ -204,6 +215,10 @@ class Core(QObject):
     def shutdown(self) -> None:
         self._clock.stop()
         self.finder.wait()
+        self.clips.stop()
+        if self._catcher:
+            self._catcher.stop()
+            self._catcher.join(3)
         self.media.stop()
         self._pool.clear()
         self._pool.waitForDone(1500)
@@ -221,7 +236,7 @@ class Core(QObject):
             self.styleChanged.emit()  # приехала обложка или длительность
             return
         self.finder.close()
-        self.loop = None
+        self.loop = self._moment = None
         if track and is_yandex(track.source):
             self.background(YandexShuffle.run, self._shuffle_is)
         elif not track or not old or track.source != old.source:
@@ -277,6 +292,8 @@ class Core(QObject):
             self.finder.follow(position)
         if self.loop:
             self._keep_loop(position)
+        if self._moment:
+            self._end_moment(position)
         self._show_line(position)
 
     def _show_line(self, position: float) -> None:
@@ -320,6 +337,125 @@ class Core(QObject):
         elif position >= end - 0.1 and self.playback.playing:
             self._looped = time.monotonic()
             self.command("seek", begin)
+
+    # --- моменты песен для тренировки ---
+    def catch(self) -> None:
+        """Записывать ли строки: по настройке, в отдельном потоке."""
+        if self.store.get("clips") and not self.demo and not self._catcher:
+            self.background(self.clips.prune)
+            self._catcher = Catcher(self.clips, self._to_catch, lambda _key: self.clipsChanged.emit())
+            self._catcher.start()
+        elif not self.store.get("clips") and self._catcher:
+            self._catcher.stop()
+            self._catcher = None
+
+    def _to_catch(self) -> tuple[str, list, float, float | None] | None:
+        """Что записывать прямо сейчас. Вызывается из потока записи."""
+        song, playback = self.song, self.playback
+        if time.monotonic() < self._voice:
+            return None  # диктор говорит поверх песни
+        if not song or not playback.playing or song.state != "ready" or not song.times or song.guide or song.heard or not song.foreign:
+            return None
+        if playback.rate != 1:
+            return None
+        at, moment = playback.now() - song.start + song.offset, self._moment
+        if moment:
+            line = moment[3]
+            return (song.key, [(line.line, line.begin, line.end)], at, line.begin - PAD) if self._sounded(moment) else None
+        if self._plan[0] is not song.times:
+            found = best(moments(song.key, song.name, song.lines, song.times, [], song.lang))
+            self._plan = (song.times, [(m.line, m.begin, m.end) for m in found])
+        return song.key, self._plan[1], at, None
+
+    def _sounded(self, moment: tuple) -> bool:
+        """Прошло ли столько времени, что кусок мог отзвучать. Плеер сообщает о перемотке не сразу, его секундам верить рано."""
+        begin, end, since, _ = moment
+        return (time.monotonic() - since) * (self.playback.rate or 1) > end - begin - 0.6
+
+    def sound_of(self, moment: Moment) -> str:
+        """Чем озвучить строку: clip — записью, live — самой песней в плеере, voice — диктором."""
+        if self.clips.has(moment.key, moment.line):
+            return "clip"
+        song = self.song
+        live = song and song.key == moment.key and song.times and moment.begin is not None and self.playback.can_seek
+        return "live" if live else "voice"
+
+    def play_moment(self, moment: Moment, slow: bool = False) -> str:
+        """Проиграть строку. Возвращает, чем озвучили."""
+        source = self.sound_of(moment)
+        self.quiet()
+        if source == "clip":
+            try:
+                self.clips.play(moment.key, moment.line, slow)
+                return source
+            except (OSError, EOFError, RuntimeError, ValueError) as error:  # файл испорчен: пусть запишется заново
+                print(f"[songlingo] запись строки: {error}", file=sys.stderr)
+                self.clips.path(moment.key, moment.line).unlink(missing_ok=True)
+                source = self.sound_of(moment)
+        if source == "live":
+            shift = self.song.start - self.song.offset
+            begin, end = moment.begin + shift - PAD, moment.end + shift + PAD + 0.25  # запас, чтобы строка успела записаться
+            self._moment = (begin, end, time.monotonic(), moment)
+            self._moved = True
+            self.command("seek", max(0.0, begin))
+            self.command("play")
+        else:
+            self.speak(moment.line, "", langs.line_language(moment.line, moment.lang), slow)
+        return source
+
+    def _end_moment(self, position: float) -> None:
+        begin, end, since, _ = self._moment
+        if self._sounded(self._moment) and end <= position < end + 5:
+            self._moment = None
+            self.command("pause")
+        elif time.monotonic() - since > 3 and not begin - 2 < position < end + 5:
+            self._moment = None  # человек сам перемотал или плеер не послушался
+
+    def quiet(self) -> None:
+        """Замолчать перед следующим звуком."""
+        self.clips.stop()
+        online.hush()
+        if self._moment or self.playback.playing:
+            self._moment = None
+            self.command("pause")
+
+    def enter_training(self) -> None:
+        if self._before is None and self.track:
+            self._before = (self.track.key, self.playback.now(), self.playback.playing)
+        if self._catcher:
+            self._catcher.hold = True
+        self.quiet()
+
+    def leave_training(self) -> None:
+        """Вернуть музыку, как была до тренировки."""
+        before, self._before = self._before, None
+        moved, self._moved = self._moved, False
+        if self._catcher:
+            self._catcher.hold = False
+        if before is None:
+            return
+        same = self.track and self.track.key == before[0]
+        if not (same and before[2]):
+            self.quiet()
+        self.clips.stop()
+        online.hush()
+        self._moment = None
+        if not same:
+            return
+        state = "play" if before[2] else "pause"
+        if moved:  # сравнивать секунды нельзя: о перемотке плеер сообщает с опозданием
+            self.command("seek", max(0.1, before[1]))
+            # Яндекс Музыка после перемотки решает сама, играть ли, поэтому говорим ей об этом чуть позже
+            QTimer.singleShot(400, lambda: self._before is None and self.command(state))
+        elif before[2]:
+            self.command("play")
+
+    def count_answer(self, right: bool) -> None:
+        """Счёт за день; храним две недели."""
+        days, today = dict(self.store.get("train_days")), time.strftime("%Y-%m-%d")
+        done, good = days.get(today, (0, 0))
+        days[today] = [done + 1, good + right]
+        self.store.set("train_days", dict(sorted(days.items())[-14:]))
 
     # --- громкость и перемешивание ---
     def get_volume(self) -> int | None:
@@ -622,9 +758,10 @@ class Core(QObject):
             base = in_line
         return base if base != in_line else text.dictionary_form(in_line, variants)
 
-    def speak(self, phrase: str, audio: str = "", lang: str = "") -> None:
+    def speak(self, phrase: str, audio: str = "", lang: str = "", slow: bool = False) -> None:
         lang = lang or langs.language([phrase])
-        self.background(lambda: online.speak(phrase, audio, "en" if lang == "auto" and phrase.isascii() else lang))
+        self._voice = time.monotonic() + 3 + len(phrase) / 8
+        self.background(lambda: online.speak(phrase, audio, "en" if lang == "auto" and phrase.isascii() else lang, slow))
 
     def add_word(self, card: dict, song: Song | None, index: int) -> bool:
         line = song.lines[index] if song and 0 <= index < len(song.lines) else ""

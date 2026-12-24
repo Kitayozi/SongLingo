@@ -4,7 +4,6 @@ from __future__ import annotations
 import csv
 import ctypes
 import random
-import re
 import time
 import webbrowser
 from html import escape
@@ -12,7 +11,7 @@ from html import escape
 from PySide6.QtCore import QEasingCurve, QEvent, QPropertyAnimation, QRectF, QSize, Qt, QTimer
 from PySide6.QtGui import QColor, QCursor, QIcon, QPainter, QPen
 from PySide6.QtWidgets import (
-    QAbstractButton, QButtonGroup, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget,
+    QAbstractButton, QButtonGroup, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget,
     QListWidgetItem, QMenu, QPushButton, QScrollArea, QSlider, QStackedWidget, QStyle, QStyledItemDelegate, QVBoxLayout,
     QWidget,
 )
@@ -22,33 +21,10 @@ from .core import Core, Song
 from .desktop import SERVICE_KEYS, Hotkeys, PlayerButtons, VolumeBar, key_name, restyle, state_text
 from .models import PACKS, SPEECH
 from .parts import (
-    ElideLabel, FlowWords, IconButton, SongWords, Toggle, WordCard, button, card_html, label,
+    ElideLabel, FlowWords, IconButton, Page, SongWords, Toggle, WordCard, button, card_html, heading, label, panel,
 )
 from .style import P
-
-
-def heading(content: str) -> QLabel:
-    return label(content, 26, 700)
-
-
-def panel() -> tuple[QFrame, QVBoxLayout]:
-    frame = QFrame()
-    frame.setObjectName("panel")
-    box = QVBoxLayout(frame)
-    box.setContentsMargins(18, 16, 18, 16)
-    box.setSpacing(8)
-    return frame, box
-
-
-class Page(QWidget):
-    def __init__(self, core: Core):
-        super().__init__()
-        self.core = core
-        self.setObjectName("page")
-        self.setAttribute(Qt.WA_StyledBackground)
-
-    def refresh(self) -> None:
-        """Вызывается, когда страницу открыли или данные изменились."""
+from .train import TrainPage
 
 
 # ---------- текст песни ----------
@@ -896,205 +872,6 @@ class SongsPage(Page):
         song = Song(row["key"], row["artist"], row["title"], row["duration"])
         song.fill(row)
         self.open_song(song)
-
-
-# ---------- тренировка ----------
-
-def gap_line(line: str, word: dict) -> str | None:
-    """Строка песни с пропуском на месте слова."""
-    for match in text.WORD.finditer(line):
-        if text.normalize(match.group()) in (word["form"], word["word"]):
-            return line[:match.start()] + "_____" + line[match.end():]
-    return None
-
-
-def same_answer(typed: str, word: dict) -> bool:
-    typed = re.sub(r"\s+", " ", typed.replace("’", "'")).strip().lower()
-    return typed in (word["form"], word["word"])
-
-
-class TrainPage(Page):
-    """Слова, которым пора повториться. Новое — выбор, затем пропуск в строке, затем карточка."""
-
-    def __init__(self, core: Core):
-        super().__init__(core)
-        self.queue: list[dict] = []
-        self.word: dict | None = None
-        self.right = self.total = self.done = 0
-
-        self.counter = label("", 14, muted=True)
-        top = QHBoxLayout()
-        top.addWidget(heading("Тренировка"))
-        top.addStretch()
-        top.addWidget(self.counter)
-
-        frame, self.box = panel()
-        self.box.setContentsMargins(32, 30, 32, 28)
-        self.box.setSpacing(12)
-        self.hint = label("", 14, muted=True, wrap=True)
-        self.question = label("", 30, 700, wrap=True)
-        self.context = label("", 16, muted=True, wrap=True)
-        self.answer = label("", 20, 600, wrap=True)
-        self.answer.setProperty("accent", True)
-        self.input = QLineEdit(placeholderText="Впиши слово из песни")
-        self.input.returnPressed.connect(self._typed)
-        self.options = QWidget()
-        grid = QGridLayout(self.options)
-        grid.setContentsMargins(0, 6, 0, 0)
-        grid.setSpacing(10)
-        self.option_buttons: list[QPushButton] = []
-        for i in range(4):
-            b = button("")
-            b.setMinimumHeight(48)
-            b.clicked.connect(lambda _=False, n=i: self._chosen(n))
-            grid.addWidget(b, i // 2, i % 2)
-            self.option_buttons.append(b)
-        self.actions = QWidget()
-        actions = QHBoxLayout(self.actions)
-        actions.setContentsMargins(0, 6, 0, 0)
-        actions.setSpacing(10)
-        self.main = button("", self._main_action, primary=True)
-        self.forgot = button("Забыл", lambda: self._grade(0))
-        self.hard = button("С трудом", lambda: self._grade(1))
-        self.good = button("Помню", lambda: self._grade(2), primary=True)
-        self.sound = IconButton("speaker", "Произнести", self._speak, 40)
-        for b in (self.main, self.forgot, self.hard, self.good):
-            actions.addWidget(b)
-        actions.addStretch()
-        actions.addWidget(self.sound)
-        for w in (self.hint, self.question, self.context, self.answer, self.input, self.options, self.actions):
-            self.box.addWidget(w)
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(32, 26, 24, 24)
-        outer.setSpacing(16)
-        outer.addLayout(top)
-        outer.addWidget(frame)
-        outer.addStretch()
-
-    def refresh(self) -> None:
-        if self.word is None:
-            self._home()
-
-    def _show(self, *visible: QWidget) -> None:
-        for w in (self.hint, self.context, self.answer, self.input, self.options,
-                  self.main, self.forgot, self.hard, self.good, self.sound):
-            w.setVisible(w in visible)
-
-    def _home(self) -> None:
-        due, total = self.core.store.due_count(), len(self.core.store.words())
-        self.word = None
-        self.counter.setText("")
-        if self.total:
-            self.question.setText(f"Верно {self.right} из {self.total}")
-            self.context.setText("Забытые слова вернутся через 10 минут, остальные позже.")
-        elif due:
-            self.question.setText(f"Слов на сегодня: {due}")
-            self.context.setText("Слова приходят вместе со строками песен, из которых ты их взял.")
-        else:
-            self.question.setText("На сегодня всё" if total else "Словарь пока пуст")
-            self.context.setText("Новые слова можно добавить прямо из текста песни.")
-        self.main.setText("Продолжить" if self.total else "Начать")
-        self._show(self.context, *([self.main] if due else []))
-
-    def _main_action(self) -> None:
-        if self.word is None:
-            self.queue = self.core.store.due(20)
-            self.right = self.done = 0
-            self.total = len(self.queue)
-            self._next()
-        elif self.kind == "card" and not self.answer.isVisible():
-            self.answer.setText(self.word["translation"])
-            self._show(self.answer, self.context, self.forgot, self.hard, self.good, self.sound)
-            self.good.setFocus()
-        elif self.kind == "gap" and not self.answer.isVisible():
-            self._typed()
-        else:
-            self._next()
-
-    def _next(self) -> None:
-        if not self.queue:
-            self._home()
-            self.total = 0
-            return
-        self.word = word = self.queue.pop(0)
-        self.done += 1
-        self.counter.setText(f"{self.done} из {self.total}")
-        others = list({w["translation"] for w in self.core.store.words()} - {word["translation"]})
-        gap = gap_line(word["line"] or "", word)
-        if word["reps"] == 0 and len(others) >= 3:
-            self.kind = "choice"
-            self.hint.setText("Выбери перевод")
-            self.question.setText(word["word"])
-            self.context.setText(word["line"])
-            options = random.sample(others, 3) + [word["translation"]]
-            random.shuffle(options)
-            for b, option in zip(self.option_buttons, options):
-                b.setText(option)
-                self._mark(b, "")
-                b.setEnabled(True)
-            self._show(self.hint, self.options, self.sound, *([self.context] if word["line"] else []))
-        elif word["reps"] == 1 and gap:
-            self.kind = "gap"
-            self.hint.setText(f"Впиши пропущенное слово: {word['translation']}")
-            self.question.setText(gap)
-            self.context.setText(word["line_ru"])
-            self.input.clear()
-            self.input.setEnabled(True)
-            self.main.setText("Проверить")
-            self._show(self.hint, self.context, self.input, self.main)
-            self.input.setFocus()
-        else:
-            self.kind = "card"
-            self.hint.setText("Вспомни перевод")
-            self.question.setText(word["word"])
-            self.context.setText(word["line"])
-            self.main.setText("Показать перевод")
-            self._show(self.hint, self.main, self.sound, *([self.context] if word["line"] else []))
-            self.main.setFocus()
-
-    @staticmethod
-    def _mark(b: QPushButton, state: str) -> None:
-        b.setProperty("state", state)
-        b.style().unpolish(b)
-        b.style().polish(b)
-
-    def _finish(self, ok: bool) -> None:
-        self.right += ok
-        self.core.store.review(self.word, 2 if ok else 0)
-        self.main.setText("Дальше")
-        self.main.show()
-        self.sound.show()
-        self.main.setFocus()
-
-    def _chosen(self, index: int) -> None:
-        right = self.word["translation"]
-        for i, b in enumerate(self.option_buttons):
-            b.setEnabled(False)
-            if b.text() == right:
-                self._mark(b, "right")
-            elif i == index:
-                self._mark(b, "wrong")
-        self._finish(self.option_buttons[index].text() == right)
-
-    def _typed(self) -> None:
-        if self.answer.isVisible():
-            self._next()
-            return
-        ok = same_answer(self.input.text(), self.word)
-        self.input.setEnabled(False)
-        self.answer.setText("Верно" if ok else f"Правильно: {self.word['form']}")
-        self.answer.show()
-        self.question.setText(self.word["line"])
-        self._finish(ok)
-
-    def _grade(self, grade: int) -> None:
-        self.right += grade > 0
-        self.core.store.review(self.word, grade)
-        self._next()
-
-    def _speak(self) -> None:
-        if self.word:
-            self.core.speak(self.word["word"], self.word["info"].get("audio", ""), self.word["info"].get("lang", "en"))
 
 
 # ---------- настройки ----------

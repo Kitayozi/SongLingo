@@ -34,6 +34,30 @@ def button(content: str, on_click=None, primary: bool = False, chip: bool = Fals
     return b
 
 
+def heading(content: str) -> QLabel:
+    return label(content, 26, 700)
+
+
+def panel() -> tuple[QFrame, QVBoxLayout]:
+    frame = QFrame()
+    frame.setObjectName("panel")
+    box = QVBoxLayout(frame)
+    box.setContentsMargins(18, 16, 18, 16)
+    box.setSpacing(8)
+    return frame, box
+
+
+class Page(QWidget):
+    def __init__(self, core: Core):
+        super().__init__()
+        self.core = core
+        self.setObjectName("page")
+        self.setAttribute(Qt.WA_StyledBackground)
+
+    def refresh(self) -> None:
+        """Вызывается, когда страницу открыли или данные изменились."""
+
+
 class ElideLabel(QLabel):
     """Однострочная надпись: длинный текст кончается многоточием, а не растягивает окно."""
 
