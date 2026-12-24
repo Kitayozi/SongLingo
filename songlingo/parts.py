@@ -8,7 +8,7 @@ from PySide6.QtWidgets import (
     QStyledItemDelegate, QToolButton, QVBoxLayout, QWidget,
 )
 
-from . import online, style, text
+from . import langs, online, style
 from .core import Core, Song
 from .style import P
 
@@ -95,6 +95,7 @@ class FlowWords(QWidget):
         self._anchor = self._end = -1  # выделение мышкой
         self._font = style.font(size, weight)
         self._words: list[tuple[str, str]] = []   # (как показать, что искать)
+        self._spaces: list[bool] = []             # нужен ли пробел после: в японском и китайском слова слитны
         self._boxes: list[QRectF] = []
         self._width = -1
         self._height = 0
@@ -106,11 +107,9 @@ class FlowWords(QWidget):
         policy.setHeightForWidth(True)
         self.setSizePolicy(policy)
 
-    def set_text(self, line: str, known: set[str]) -> None:
-        self._words = []
-        for token in line.split():
-            match = text.WORD.search(token)
-            self._words.append((token, text.normalize(match.group()) if match else ""))
+    def set_text(self, line: str, known: set[str], lang: str = "en") -> None:
+        found = langs.tokens(line, lang)
+        self._words, self._spaces = [(shown, word) for shown, word, _ in found], [space for *_, space in found]
         self.known = known
         self._hover = -1
         self._width = -1
@@ -135,12 +134,12 @@ class FlowWords(QWidget):
         space, height = fm.horizontalAdvance(" "), fm.height() * 1.12
         x = y = 0.0
         self._boxes = []
-        for token, _ in self._words:
+        for (token, _), gap in zip(self._words, self._spaces):
             w = fm.horizontalAdvance(token)
             if x and x + w > width:
                 x, y = 0.0, y + height
             self._boxes.append(QRectF(x, y, w, height))
-            x += w + space
+            x += w + (space if gap else 0)
         if self._center:
             for top in {b.top() for b in self._boxes}:
                 row = [b for b in self._boxes if b.top() == top]
@@ -227,7 +226,8 @@ class FlowWords(QWidget):
         if first == last:
             chosen = self._words[first][1]
         else:
-            chosen = " ".join(token for token, _ in self._words[first:last + 1]).strip(" .,!?:;()\"“”")
+            chosen = "".join(token + " " * gap for (token, _), gap in zip(
+                self._words[first:last + 1], self._spaces[first:last + 1])).strip(" .,!?:;()\"“”、。！？「」")
         self.wordClicked.emit(chosen, self.mapToGlobal(self._boxes[first].bottomLeft().toPoint()))
 
 
@@ -391,7 +391,7 @@ class WordCard(Card):
 
     def _speak(self) -> None:
         if self._card:
-            self.core.speak(self._card["word"], self._card["audio"])
+            self.core.speak(self._card["word"], self._card["audio"], self._card.get("lang", "en"))
         else:
             self.core.speak(self.word.text())
 
@@ -481,7 +481,7 @@ class SongWords(QWidget):
 
     def show_song(self, song: Song | None) -> None:
         self.song = song
-        ready = song is not None and song.state == "ready" and song.english
+        ready = song is not None and song.state == "ready" and song.foreign
         known = self.core.store.known()
         words = {"useful": song.useful_words(), "all": list(song.words),
                  "mine": [w for w in song.words if w in known]} if ready else {m: [] for m, _ in self.MODES}
@@ -496,7 +496,8 @@ class SongWords(QWidget):
         self.empty.setText("Переводчик просит подождать. Слова переведутся сами, а любое можно нажать уже сейчас."
                            if waiting else {"useful": "Сложных слов здесь нет. Загляни во «Все».",
                             "mine": "Нажми плюсик у слова, и оно появится здесь."}.get(mode, "")
-                           if ready else "Здесь появятся слова из песни.")
+                           if ready else "Песня на русском, переводить нечего." if song and song.state == "ready" else
+                           "Здесь появятся слова из песни.")
         self.list.setVisible(bool(rows))
         shown = (song.key if song else "", mode, tuple(rows))
         if shown == self._shown:

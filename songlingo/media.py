@@ -43,6 +43,7 @@ class Playback:
     rate: float = 1.0
     can_seek: bool = False
     stamp: float = 0.0
+    shuffle: bool | None = None  # None — плеер не даёт Windows управлять перемешиванием
 
     def now(self) -> float:
         if not self.playing:
@@ -88,6 +89,8 @@ class SystemMedia(threading.Thread):
         self._key: tuple | None = None
         self._own_start = 0.0
         self._own_pos = 0.0
+        self._duration = 0.0
+        self._stale = 0  # сколько опросов подряд длина осталась от прошлой песни
 
     # --- команды плееру (вызываются из окна) ---
     def command(self, name: str, seconds: float = 0.0) -> None:
@@ -101,6 +104,8 @@ class SystemMedia(threading.Thread):
         try:
             if name == "seek":
                 await s.try_change_playback_position_async(int(max(0.0, seconds) * 10_000_000))
+            elif name == "shuffle":
+                await s.try_change_shuffle_active_async(not s.get_playback_info().is_shuffle_active)
             else:
                 await {
                     "toggle": s.try_toggle_play_pause_async,
@@ -159,12 +164,18 @@ class SystemMedia(threading.Thread):
         # У роликов длительность сначала бывает от рекламы, поэтому и она в ключе.
         key = (props.artist, props.title, props.thumbnail is not None, round(duration / 3))
         if key != self._key:
+            old = bool(self._key and key[:2] != self._key[:2] and duration and abs(duration - self._duration) < 0.01)
+            if old and self._stale < 4:
+                self._stale += 1  # название уже новое, а длина и секунда ещё от прошлой песни: подождём
+                return
+            self._stale, self._duration = 0, duration
             if self._key is None or key[:2] != self._key[:2]:
                 self._own_pos, self._own_start = 0.0, time.monotonic()
             self._key = key
             self.on_track(Track(
                 title=props.title, artist=props.artist, album=props.album_title or "",
-                duration=duration, cover=await self._cover(props.thumbnail),
+                duration=0.0 if old else duration,  # на паузе плеер так и держит чужую длину: лучше никакой, чем неверная
+                cover=await self._cover(props.thumbnail),
                 source=session.source_app_user_model_id,
             ))
 
@@ -174,6 +185,7 @@ class SystemMedia(threading.Thread):
             rate=info.playback_rate or 1.0,
             can_seek=bool(info.controls and info.controls.is_playback_position_enabled),
             stamp=time.monotonic(),
+            shuffle=bool(info.is_shuffle_active) if info.controls and info.controls.is_shuffle_enabled else None,
         ))
 
     def _position(self, timeline, duration: float, playing: bool, rate: float = 1.0) -> float:
@@ -218,7 +230,7 @@ class DemoMedia:
     def __init__(self, on_track, on_playback, any_player: bool = True):
         self.on_playback = on_playback
         self.any_player = any_player
-        self.state = Playback(position=9.0, playing=True, can_seek=True, stamp=time.monotonic())
+        self.state = Playback(position=9.0, playing=True, can_seek=True, stamp=time.monotonic(), shuffle=False)
         self.on_track_cb = on_track
 
     def start(self) -> None:
@@ -230,8 +242,10 @@ class DemoMedia:
 
     def command(self, name: str, seconds: float = 0.0) -> None:
         pos = self.state.now() % self.DURATION
-        playing = self.state.playing
-        if name == "toggle":
+        playing, shuffle = self.state.playing, self.state.shuffle
+        if name == "shuffle":
+            shuffle = not shuffle
+        elif name == "toggle":
             playing = not playing
         elif name in ("play", "pause"):
             playing = name == "play"
@@ -239,5 +253,5 @@ class DemoMedia:
             pos = seconds
         else:
             pos = 0.0
-        self.state = Playback(pos, playing, 1.0, True, time.monotonic())
+        self.state = Playback(pos, playing, 1.0, True, time.monotonic(), shuffle)
         self.on_playback(self.state)

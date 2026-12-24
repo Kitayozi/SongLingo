@@ -9,7 +9,7 @@ import time
 
 import requests
 
-from . import online, text
+from . import langs, online, text
 from .align import Aligner
 from .ear import Ear
 from .media import Track
@@ -260,9 +260,9 @@ class Finder:
             self.core.notify.emit(UNKNOWN, what)
 
     def _write_down(self, song) -> None:
-        song.state, song.heard, song.english = "loading", True, True
+        song.state, song.heard, song.lang = "loading", True, "en"
         song.stage = "Песню узнать не удалось, поэтому записываю слова на слух. Первые строки появятся через несколько секунд."
-        song.lines, song.ru, song.times = [], [], []
+        song.lines, song.ru, song.times, song.sound = [], [], [], []
         self._kept[song.key] = song
         self.core.songChanged.emit()
 
@@ -327,8 +327,9 @@ class Finder:
         song.times += [at for at, _ in new]
         song.lines += [s for _, s in new]
         song.ru += [""] * len(new)
+        song.sound += [""] * len(new)
         song.state, song.stage = "ready", ""
-        fresh = {w: i for w, i in text.song_words(song.lines).items() if w not in song.words}
+        fresh = {w: i for w, i in langs.song_words(song.lines, "en").items() if w not in song.words}
         song.words.update(fresh)
         self.core.songChanged.emit()
         self.core.refresh_line()
@@ -338,7 +339,7 @@ class Finder:
     def catch_up(self, song) -> None:
         """Переводчики снова отвечают: переводим услышанное, что осталось без перевода."""
         first = next((i for i, ru in enumerate(song.ru) if not ru), len(song.ru))
-        words = {w: i for w, i in song.words.items() if text.is_useful(w) and w not in song.words_ru}
+        words = {w: i for w, i in song.words.items() if langs.is_useful(w) and w not in song.words_ru}
         if first < len(song.ru) or words:
             self._translate(song, first, words)
 

@@ -12,7 +12,8 @@ from .core import ROOT
 
 ASSETS = ROOT / "assets"
 THEMES: dict[str, dict[str, str]] = json.loads((ASSETS / "themes.json").read_text("utf-8"))
-FONT = "Segoe UI Variable Display"
+# После основного шрифта — ровные шрифты для японского, корейского и китайского: без них мелкий текст рисуется точками
+FONTS = ("Segoe UI Variable Display", "Segoe UI", "Yu Gothic UI", "Malgun Gothic", "Microsoft YaHei UI")
 
 
 class Palette:
@@ -74,7 +75,8 @@ def cover_color(data: bytes) -> QColor | None:
 
 
 def font(size: float, weight: int = 400) -> QFont:
-    f = QFont(FONT)
+    f = QFont()
+    f.setFamilies(FONTS)
     f.setPixelSize(round(size))
     f.setWeight(QFont.Weight(weight))
     return f
@@ -142,7 +144,7 @@ def sheet() -> str:
     t, m, a, r, s, b = (c.name() for c in (P.text, P.muted, P.accent, P.raised, P.surface, P.bg))
     hover = mix(P.raised, P.text, 0.08).name()
     return f"""
-    * {{ font-family: "{FONT}", "Segoe UI"; color: {t}; outline: none; }}
+    * {{ font-family: {", ".join(f'"{name}"' for name in FONTS)}; color: {t}; outline: none; }}
     QLabel {{ background: transparent; }}
     QLabel[muted="true"] {{ color: {m}; }}
     QLabel[accent="true"] {{ color: {a}; }}
@@ -182,6 +184,8 @@ def sheet() -> str:
     QSlider::groove:horizontal {{ background: {r}; height: 4px; border-radius: 2px; }}
     QSlider::sub-page:horizontal {{ background: {a}; border-radius: 2px; }}
     QSlider::handle:horizontal {{ background: {t}; width: 16px; margin: -6px 0; border-radius: 8px; }}
+    QSlider::handle:horizontal:disabled {{ background: {r}; }}
+    QSlider::sub-page:horizontal:disabled {{ background: {r}; }}
     QMenu {{ background: {s}; border: 1px solid {r}; padding: 6px; }}
     QMenu::item {{ padding: 7px 22px; border-radius: 6px; }}
     QMenu::item:selected {{ background: {r}; }}

@@ -21,7 +21,7 @@ from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from songlingo import style  # noqa: E402
 from songlingo.core import Core  # noqa: E402
-from songlingo.desktop import DesktopWidget, Flyout, Hotkey, Tray, key_name  # noqa: E402
+from songlingo.desktop import DesktopWidget, Flyout, Hotkeys, Tray  # noqa: E402
 from songlingo.parts import WordCard  # noqa: E402
 from songlingo.window import MainWindow  # noqa: E402
 
@@ -38,8 +38,10 @@ class App:
         self.apply_theme()
         self.core.styleChanged.connect(self.apply_theme)  # первым: окна перекрашиваются уже по новым цветам
         self.card = WordCard(self.core)
-        self.hotkey = Hotkey(self.core.toggle_widget)
-        self.window = MainWindow(self.core, self.card, self.hotkey)
+        core = self.core
+        self.hotkeys = Hotkeys({"widget_key": core.toggle_widget, "play_key": lambda: core.command("toggle"),
+                                "repeat_key": core.repeat_current, "save_key": core.save_current})
+        self.window = MainWindow(self.core, self.card, self.hotkeys)
         self.widget = DesktopWidget(self.core, self.card, lambda: self.window.open_page("now"))
         self.flyout = Flyout(self.core, self.card, self.window.open_page)
         self.tray = Tray(self.core, self.flyout, self.window.open_page, self.quit)
@@ -61,9 +63,8 @@ class App:
 
     def start(self) -> None:
         self.tray.show()
-        key = self.core.store.get("widget_key")
-        if not self.hotkey.assign(key):
-            print(f"[songlingo] {key_name(key)} занято другой программой", file=sys.stderr)
+        for busy in self.hotkeys.assign_all(self.core.store):
+            print(f"[songlingo] {busy} занято другой программой", file=sys.stderr)
         self.core.widgetChanged.emit()
         if "--quiet" not in sys.argv:
             self.window.open_page("now")
@@ -73,7 +74,7 @@ class App:
 
     def quit(self) -> None:
         self.tray.hide()
-        self.hotkey.release()
+        self.hotkeys.release()
         self.core.shutdown()
         self.qt.exit(0)  # не quit(): тот просит окна закрыться, а наше в ответ прячется в трей
 

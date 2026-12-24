@@ -1,16 +1,22 @@
 """Запуск: python -m unittest discover tests"""
+import asyncio
+import os
 import sys
 import tempfile
 import time
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+os.environ["SONGLINGO_HOME"] = tempfile.mkdtemp(prefix="songlingo-test-")  # словарь и модели человека не трогаем
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from songlingo import align, ear, finder, local, media, models, online, text  # noqa: E402
-from songlingo.desktop import key_name  # noqa: E402
+from songlingo import align, finder, langs, local, media, models, online, sound, text  # noqa: E402
+from songlingo.core import Core  # noqa: E402
+from songlingo import VERSION  # noqa: E402
+from songlingo.desktop import SERVICE_KEYS, key_name  # noqa: E402
 from songlingo.store import Store, next_review  # noqa: E402
 from songlingo.window import gap_line, same_answer  # noqa: E402
 
@@ -42,10 +48,10 @@ class TextTest(unittest.TestCase):
 
     def test_every_word_of_the_song_is_listed_once_in_order(self):
         lines = ["I love the harbor", "", "the restless harbor and the shitty tide"]
-        words = text.song_words(lines)
+        words = langs.song_words(lines, "en")
         self.assertEqual(list(words), ["i", "love", "the", "harbor", "restless", "and", "shitty", "tide"])
         self.assertEqual(words["tide"], 2)
-        self.assertEqual([w for w in words if text.is_useful(w)], ["harbor", "restless", "tide"])
+        self.assertEqual([w for w in words if langs.is_useful(w)], ["harbor", "restless", "tide"])
 
     def test_word_meaning_is_cut_from_the_translated_line(self):
         self.assertEqual(text.mark_word("Don’t lose your Guts, now", "guts"), "Don’t lose your <a>Guts</a>, now")
@@ -68,7 +74,7 @@ class TextTest(unittest.TestCase):
 
 class OnlineTest(unittest.TestCase):
     def test_merged_lines_are_split_until_they_match(self):
-        def fake(query, *_):
+        def fake(query, *_, **_kw):
             lines = query.split("\n")
             return [[["|".join(lines)]]] if len(lines) > 1 else [[[lines[0].upper()]]]
         with mock.patch.object(online, "_google", fake):
@@ -120,7 +126,7 @@ class OnlineTest(unittest.TestCase):
     def test_backup_translator_keeps_lines_in_place(self):
         asked = []
 
-        def fake(query):
+        def fake(query, _source="en"):
             asked.append(query)
             return query.upper() if len(asked) == 1 else "склеено"
         lines = ["a" * 300, "", "b" * 300, "a" * 300]
@@ -130,7 +136,7 @@ class OnlineTest(unittest.TestCase):
         self.assertTrue(all(len(q.encode()) <= 480 for q in asked))
 
     def test_words_are_translated_inside_their_lines(self):
-        def fake(block):
+        def fake(block, _source="en"):
             return ["<a>смелость</a> есть" if "<a>guts</a>" in s else "без метки" if "<a>" in s else "само" for s in block]
         with mock.patch.object(online, "_translate_block", fake):
             self.assertEqual(online.translate_words(["the guts"], {"the": 0, "guts": 0}), {"the": "само", "guts": "смелость"})
@@ -370,15 +376,24 @@ class FinderTest(unittest.TestCase):
 
 class LocalTranslatorTest(unittest.TestCase):
     def test_word_takes_its_meaning_from_the_line(self):
-        def run(lines):
+        def run(lines, _model=None):
             known = {"Do you have the guts": ("У тебя есть смелость?", ["Do", "you", "have", "the", "guts"],
                                               [("У", .7), ("тебя", .8), ("есть", .7), ("есть", .3), ("смелость?", .9)]),
                      "the": ("The", [], []), "do": ("делать", [], [])}
             return [known[s] for s in lines]
-        with mock.patch.object(local, "_run", run):
+        with mock.patch.object(local, "_run", run), mock.patch.object(models.Model, "ready", lambda _m: True):
             ru, words = local.translate(["Do you have the guts", ""], {"do": 0, "the": 0, "guts": 0})
         self.assertEqual(ru, ["У тебя есть смелость?", ""])
         self.assertEqual(words, {"do": "у", "guts": "смелость"})  # у артикля перевода нет
+
+    def test_two_sentences_in_a_line_are_translated_apart(self):
+        self.assertEqual(local._sentences("Don't stop. Keep dancing."), ["Don't stop.", "Keep dancing."])
+        self.assertEqual(local._sentences("Mr... well"), ["Mr...", "well"])
+        self.assertEqual(local._sentences("行くよ。待って"), ["行くよ。", "待って"])
+        self.assertEqual(local._sentences("..."), ["..."])
+
+    def test_line_without_a_model_stays_empty(self):
+        self.assertEqual(local.translate(["Tere hommikust", ""], {"tere": 0}, "et"), (["", ""], {}))
 
     def test_song_spelling_is_made_plain(self):
         self.assertEqual(local._simple("I AIN'T DONE"), "I ain't done")
@@ -421,6 +436,16 @@ class StoreTest(unittest.TestCase):
         self.store = Store(Path(self.dir.name) / "t.db")
         self.assertEqual(self.store.get("theme"), "Лес")
         self.assertEqual(self.store.song("k")["offset"], 0.5)
+
+    def test_daily_copy(self):
+        self.add()
+        self.store.backup()
+        self.store.backup()
+        copies = list((Path(self.dir.name) / "backups").iterdir())
+        self.assertEqual(len(copies), 1)
+        copy = Store(copies[0])
+        self.assertEqual([w["word"] for w in copy.words()], ["lantern"])
+        copy.close()
 
     def test_favourites(self):
         self.add()
@@ -469,6 +494,30 @@ class MediaTest(unittest.TestCase):
             self.assertEqual(media.pick_session(pair, True, 4, current).source_app_user_model_id, want)
         self.assertIsNone(media.pick_session([self.session("Chrome", 4)], False, 4))
 
+    def test_length_of_the_previous_song_is_not_believed(self):
+        seen = []
+        player = media.SystemMedia(seen.append, lambda _pb: None)
+        now = SimpleNamespace(title="One", artist="A", album_title="", thumbnail=None)
+
+        async def props():
+            return now
+        line = SimpleNamespace(end_time=timedelta(seconds=100), position=timedelta(0), last_updated_time=datetime.now(timezone.utc))
+        info = SimpleNamespace(playback_status=5, playback_rate=1.0, controls=None)
+        session = SimpleNamespace(source_app_user_model_id="Chrome", try_get_media_properties_async=props,
+                                  get_timeline_properties=lambda: line, get_playback_info=lambda: info)
+        manager = SimpleNamespace(get_sessions=lambda: [session])
+
+        def poll(times=1):
+            for _ in range(times):
+                asyncio.run(player._poll(manager, 4))
+            return [(t.title, t.duration) for t in seen]
+        poll()
+        now.title = "Two"
+        self.assertEqual(poll(2), [("One", 100.0)])                       # ждём новую длину
+        self.assertEqual(poll(4)[1:], [("Two", 0.0)])                     # не дождались: длина неизвестна
+        line.end_time = timedelta(seconds=250)
+        self.assertEqual(poll(3)[2:], [("Two", 250.0)])
+
     def test_yandex_browser_is_a_browser(self):
         self.assertTrue(media.is_browser("Yandex.ABCDEF"))
         self.assertFalse(media.is_browser("ru.yandex.desktop.music"))
@@ -478,6 +527,153 @@ class MediaTest(unittest.TestCase):
 class KeyTest(unittest.TestCase):
     def test_names(self):
         self.assertEqual([key_name(k) for k in ([3, 0x4C], [6, 0x74], None)], ["Ctrl+Alt+L", "Ctrl+Shift+F5", "не задано"])
+
+    def test_punctuation_keys_have_names(self):
+        self.assertEqual([key_name([3, code])[9:] for code in (0xBA, 0xDE, 0xDB, 0xDD, 0x20, 0x61)], [";", "'", "[", "]", "Пробел", "Num 1"])
+        self.assertFalse(SERVICE_KEYS & {0xBA, 0xDE, 0xDB, 0xDD, *range(0x30, 0x5B), *range(0x70, 0x88)})
+
+
+class LanguageTest(unittest.TestCase):
+    SONGS = {
+        "en": ["Paper lanterns over the harbor", "and I wait for you"], "ru": ["Я жду тебя под дождём"], "uk": ["Я чекаю на тебе під дощем"],
+        "ko": ["오늘 밤 너와 함께 걷고 싶어", "Dance with me tonight"], "ja": ["今夜君と一緒に歩きたい"], "zh": ["今晚我想和你一起散步"],
+        "es": ["Esta noche quiero caminar contigo"], "fr": ["Je t'attends dans la rue sous la pluie"],
+        "de": ["Ich warte auf dich im Regen"], "it": ["Ti aspetto sotto la pioggia", "Il mio cuore è ancora in inverno"]}
+
+    def test_language_of_the_song(self):
+        for code, lines in self.SONGS.items():
+            self.assertEqual(langs.language(lines), code)
+        self.assertEqual(langs.language([]), "auto")
+
+    def test_line_in_another_language(self):
+        self.assertEqual([langs.line_language(s, "ko") for s in self.SONGS["ko"]], ["ko", "en"])
+        self.assertEqual(langs.line_language("今夜", "ja"), "ja")
+        self.assertEqual(langs.line_language("Привет", "en"), "ru")
+
+    def test_tokens_give_the_line_back(self):
+        for code, lines in self.SONGS.items():
+            for line in lines + ["", "—", "🎵 la la", "「君」、と！"]:
+                shown = "".join(s + " " * gap for s, _, gap in langs.tokens(line, code))
+                self.assertEqual(shown.strip(), line.strip(), code)
+
+    def test_korean_reading(self):
+        for line, want in (("사랑해", "saranghae"), ("같이", "gachi"), ("한국말", "hangungmal"), ("괜찮아", "gwaenchana"),
+                           ("설날", "seollal"), ("좋아 oh", "joa oh")):
+            self.assertEqual(langs.reading(line, "ko"), want)
+
+    def test_hidden_word(self):
+        self.assertEqual(langs.hide("Paper lanterns, lanterns", "lanterns"), "Paper _____, _____")
+        self.assertEqual(langs.hide("今夜君と", "君"), "今夜_____と")
+
+    def test_word_of_an_unspaced_line_is_marked(self):
+        self.assertEqual(text.mark_word("今夜君と", "君"), "今夜<a>君</a>と")
+
+    def test_each_language_is_asked_on_its_own(self):
+        asked = []
+
+        def fake(block, source="en"):
+            asked.append(source)
+            return ["ru " + s for s in block]
+        with mock.patch.object(online, "_translate_block", fake):
+            out = online.translate_lines(["너와 함께", "Dance with me", "", "Привет"], "ko")
+        self.assertEqual((asked, out), (["ko", "en"], ["ru 너와 함께", "ru Dance with me", "", ""]))
+
+
+class SoundTest(unittest.TestCase):
+    def test_player_and_its_program(self):
+        for process, source, want in (("Яндекс Музыка.exe", "ru.yandex.desktop.music", True), ("chrome.exe", "Chrome", True),
+                                      ("browser.exe", "Yandex.ABC", True), ("Spotify.exe", "SpotifyAB.SpotifyMusic_z!Spotify", True),
+                                      ("chrome.exe", "ru.yandex.desktop.music", False), ("steam.exe", "Chrome", False)):
+            self.assertEqual(sound.same_program(process, source), want, process)
+
+    def test_silent_player_has_no_volume(self):
+        volume = sound.Volume()
+        with mock.patch.object(volume, "_sessions", return_value=[]):
+            self.assertIsNone(volume.get("Chrome"))
+            volume.set("Chrome", 50)
+
+
+class CoreTest(unittest.TestCase):
+    """Ядро без плеера и сети: фоновые дела копятся в jobs, их выполняем сами в нужном порядке."""
+    LYRICS = {"lines": ["one line", "two line"], "times": [10.0, 20.0]}
+
+    def setUp(self):
+        self.core = Core(demo=True)
+        self.core.demo, self.jobs, self.sent = False, [], []
+        self.core.background = lambda fn, done=None, failed=None: self.jobs.append((fn, done, failed))
+        self.core.media.command = lambda name, seconds=0.0: self.sent.append((name, seconds))
+        self.core.retry_later = lambda _song: None
+
+    def tearDown(self):
+        self.core.store.close()
+
+    def play(self, title, duration):
+        self.core._on_track(media.Track(title, "Band", "", duration, b"", "Chrome"))
+        return self.jobs.pop(0)
+
+    def test_late_answer_for_the_old_length_is_dropped(self):
+        first = self.play("Late", 100.0)
+        self.jobs.clear()
+        second = self.play("Late", 200.0)
+        second[1](dict(self.LYRICS))
+        first[1]({"lines": ["wrong"], "times": [1.0]})
+        self.assertEqual((self.core.song.lines, self.core.song.duration), (self.LYRICS["lines"], 200.0))
+        self.assertEqual(self.core.store.song(self.core.song.key)["duration"], 200.0)
+
+    def test_text_saved_for_another_length_is_checked(self):
+        self.core.store.save_song(media.Track("Old", "Band").key, "Band", "Old", 100.0,
+                                  dict(self.LYRICS, ru=["раз", "два"], title_ru="", words_ru={"one": "раз"}))
+        job = self.play("Old", 200.0)
+        self.assertEqual((self.core.song.state, self.core.song.ru), ("ready", ["раз", "два"]))
+        job[1]({"lines": ["two line", "one line"], "times": [5.0, 9.0]})
+        self.assertEqual((self.core.song.times, self.core.song.ru), ([5.0, 9.0], ["два", "раз"]))
+
+    def test_translation_of_a_replaced_text_is_dropped(self):
+        self.play("Swap", 100.0)[1](dict(self.LYRICS))
+        lines_ready = self.jobs[0][1]
+        self.core.take_lyrics(self.core.song, {"lines": ["other"], "times": [1.0]})
+        lines_ready(["раз", "два"])
+        self.assertEqual(self.core.song.ru, [""])
+
+    def test_line_is_repeated_until_released(self):
+        self.play("Loop", 100.0)[1](dict(self.LYRICS))
+        core = self.core
+        core.playback = media.Playback(12.0, True, 1.0, True, time.monotonic())
+        core.toggle_loop(core.song, 0)
+        self.assertEqual(self.sent, [("seek", 10.0), ("play", 0.0)])
+        core._keep_loop(20.5)                       # плеер ещё не перешёл
+        core._looped -= 5
+        core._keep_loop(15.0)
+        self.assertEqual(len(self.sent), 2)
+        core._keep_loop(20.0)
+        self.assertEqual(self.sent[2:], [("seek", 10.0)])
+        core._looped -= 5
+        core._keep_loop(60.0)                       # человек перемотал
+        self.assertIsNone(core.loop)
+
+    def test_yandex_shuffle_goes_through_its_window(self):
+        core = self.core
+        core.track = media.Track("X", "Band", "", 100.0, b"", "ru.yandex.desktop.music")
+        core.playback = media.Playback()
+        core.toggle_shuffle()
+        core.toggle_shuffle()                       # второе нажатие, пока идёт первое, лишнее
+        self.assertEqual(len(self.jobs), 1)
+        self.jobs[0][1](True)
+        self.assertTrue(core.shuffle)
+        core.track = media.Track("X", "Band", "", 100.0, b"", "Chrome")
+        self.assertFalse(core.can_shuffle())
+
+    def test_russian_song_is_not_translated(self):
+        self.play("Наша", 100.0)[1]({"lines": ["Я жду тебя под дождём"], "times": [1.0]})
+        self.assertEqual((self.jobs, self.core.song.lang), ([], "ru"))
+
+
+class UpdateTest(unittest.TestCase):
+    def test_versions_are_compared_as_numbers(self):
+        for tag, want in (("v99.0.0", "99.0.0"), ("v1.2.9", ""), (f"v{VERSION}", "")):
+            answer = SimpleNamespace(raise_for_status=lambda: None, json=lambda tag=tag: {"tag_name": tag})
+            with mock.patch.object(online.http, "get", return_value=answer):
+                self.assertEqual(online.newer_version(), want)
 
 
 class TrainTest(unittest.TestCase):

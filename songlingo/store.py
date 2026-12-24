@@ -6,6 +6,7 @@ import os
 import sqlite3
 import threading
 import time
+from contextlib import closing
 from pathlib import Path
 
 HOME = Path(os.environ.get("SONGLINGO_HOME") or Path.home() / ".songlingo")
@@ -33,7 +34,9 @@ DEFAULTS = {
     "theme": "Ночь", "cover_accent": True, "opacity": 92, "scale": 100,
     "widget": False, "widget_mode": "top", "widget_pos": None, "widget_compact": False,
     "widget_key": [3, 0x4C], "widget_hint": False, "tray_hint": False,  # Ctrl+Alt+L
-    "view": "text", "words_view": "useful",
+    "play_key": None, "repeat_key": None, "save_key": None,  # остальные клавиши человек назначает сам
+    "view": "text", "words_view": "useful", "show_sound": True,
+    "check_updates": True, "updates_at": 0.0,
     "by_sound": True, "by_words": False,  # узнавать песни по отпечатку; записывать слова на слух
     "any_player": True, "pause_on_word": True, "autostart": False,
 }
@@ -54,7 +57,7 @@ def next_review(reps: int, interval: float, ease: float, grade: int) -> tuple[in
 
 class Store:
     def __init__(self, path: Path | None = None):
-        path = path or HOME / "songlingo.db"
+        self.path = path = path or HOME / "songlingo.db"
         path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._db = sqlite3.connect(path, check_same_thread=False)
@@ -84,6 +87,20 @@ class Store:
     def close(self) -> None:
         with self._lock:
             self._db.close()
+
+    def backup(self, keep: int = 3) -> None:
+        """Раз в день копия словаря рядом с ним: вдруг файл испортится или что-то удалят случайно."""
+        folder = self.path.parent / "backups"
+        copy = folder / f"songlingo-{time.strftime('%Y-%m-%d')}.db"
+        if copy.exists():
+            return
+        folder.mkdir(exist_ok=True)
+        part = copy.with_suffix(".part")
+        with self._lock, closing(sqlite3.connect(part)) as out:
+            self._db.backup(out)
+        part.replace(copy)
+        for old in sorted(folder.glob("songlingo-*.db"))[:-keep]:
+            old.unlink()
 
     # --- настройки ---
     def get(self, key: str):

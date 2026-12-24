@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ctypes
 import difflib
+import hashlib
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -10,8 +11,8 @@ from pathlib import Path
 
 import requests
 
-from . import local, text
-from .models import TRANSLATOR
+from . import VERSION, langs, local, text
+from .models import PACKS
 from .store import HOME, Store
 
 LRCLIB = "https://lrclib.net/api"
@@ -22,9 +23,11 @@ TTS = "https://translate.google.com/translate_tts"
 CHUNK = 1500  # символов за один запрос перевода
 MIX_SECONDS = 15 * 60  # ролик длиннее — это сборник, а не песня
 YOUTUBE = "https://www.youtube.com/youtubei/v1/"
+RELEASES = "https://github.com/Kitayozi/SongLingo/releases/latest"
+LATEST = "https://api.github.com/repos/Kitayozi/SongLingo/releases/latest"
 
 http = requests.Session()
-http.headers["User-Agent"] = "SongLingo/1.2"
+http.headers["User-Agent"] = f"SongLingo/{VERSION}"
 
 
 # ---------- тексты песен ----------
@@ -278,7 +281,7 @@ class _Pause:
     def start(cls) -> None:
         if not cls.left():  # несколько отказов подряд от одной песни — это одна пауза
             cls.until = time.monotonic() + cls.length
-            cls.length = min(cls.length * 2, 900.0)
+            cls.length = min(cls.length * 2, 3600.0)
 
 
 def translator_pause() -> float:
@@ -306,10 +309,10 @@ def trouble(error: Exception) -> str:
     return "Перевод не загрузился. Проверь интернет."
 
 
-def _mymemory(query: str) -> str:
+def _mymemory(query: str, source: str = "en") -> str:
     if time.monotonic() < _Pause.backup_until:
         raise TranslatorBusy("запасной переводчик исчерпан")
-    r = http.get(MYMEMORY, params={"q": query, "langpair": "en|ru"}, timeout=12)
+    r = http.get(MYMEMORY, params={"q": query, "langpair": f"{'Autodetect' if source == 'auto' else source}|ru"}, timeout=12)
     data = r.json() if r.status_code in (200, 429) else r.raise_for_status() or {}
     if data.get("quotaFinished") or str(data.get("responseStatus")) != "200":
         _Pause.backup_until = time.monotonic() + 3600
@@ -317,89 +320,107 @@ def _mymemory(query: str) -> str:
     return data["responseData"]["translatedText"]
 
 
-def backup_lines(lines: list[str]) -> list[str]:
+def _groups(lines: list[str], song: str) -> dict[str, list[str]]:
+    """Разные строки песни по языкам: {язык: строки}. Припевы — один раз, русское переводить незачем."""
+    out: dict[str, list[str]] = {}
+    for s in dict.fromkeys(filter(None, lines)):
+        if (code := langs.line_language(s, song)) != "ru":
+            out.setdefault(code, []).append(s)
+    return out
+
+
+def _blocks(items: list, size, limit: int) -> list[list]:
+    out, total = [[]], 0
+    for item in items:
+        if total + size(item) > limit and out[-1]:
+            out.append([])
+            total = 0
+        out[-1].append(item)
+        total += size(item) + 1
+    return [block for block in out if block]
+
+
+def offline(code: str) -> bool:
+    """Можно ли переводить с этого языка на самом компьютере."""
+    return code in PACKS and PACKS[code].ready()
+
+
+def backup_lines(lines: list[str], song: str = "en") -> list[str]:
     """Черновой перевод, пока Google на паузе: на самом компьютере, а без модели через MyMemory (до 500 байт за запрос)."""
-    if TRANSLATOR.ready():
-        return local.translate(lines)[0]
-    unique = list(dict.fromkeys(s for s in lines if s))
-    blocks: list[list[str]] = [[]]
-    for s in unique:
-        if len("\n".join(blocks[-1] + [s]).encode()) > 480 and blocks[-1]:
-            blocks.append([])
-        blocks[-1].append(s)
     ru: dict[str, str] = {}
-    for block in filter(None, blocks):
-        out = [s.strip() for s in _mymemory("\n".join(block)).split("\n")]
-        if len(out) == len(block):  # склеенный кусок лучше пропустить, чем показать не под той строкой
-            ru.update(zip(block, out))
+    busy = None
+    for code, group in _groups(lines, song).items():
+        if offline(code):
+            ru.update(zip(group, local.translate(group, None, song)[0]))
+            continue
+        try:
+            for block in _blocks(group, lambda s: len(s.encode()), 480):
+                out = [s.strip() for s in _mymemory("\n".join(block), code).split("\n")]
+                if len(out) == len(block):  # склеенный кусок лучше пропустить, чем показать не под той строкой
+                    ru.update(zip(block, out))
+        except TranslatorBusy as error:
+            busy = error  # остальные языки песни ещё можно перевести на компьютере
+    if busy and not ru:
+        raise busy
     return [ru.get(s, "") for s in lines]
 
 
-def backup_words(lines: list[str], words: dict[str, int]) -> dict[str, str]:
+def backup_words(lines: list[str], words: dict[str, int], song: str = "en") -> dict[str, str]:
     """То же для слов песни. MyMemory переводит их сами по себе, поэтому спрашиваем только главные."""
-    if TRANSLATOR.ready():
-        return local.translate(lines, words)[1]
-    useful = [w for w in words if text.is_useful(w)][:60]
-    return {w: ru.lower() for w, ru in zip(useful, backup_lines(useful)) if ru}
+    out = local.translate(lines, words, song)[1]
+    if out or offline(song):
+        return out
+    useful = [w for w in words if langs.is_useful(w)][:60]
+    return {w: ru.lower() for w, ru in zip(useful, backup_lines(useful, song)) if ru}
 
 
-def _translate_block(block: list[str]) -> list[str]:
-    data = _google("\n".join(block))
+def _translate_block(block: list[str], source: str = "en") -> list[str]:
+    data = _google("\n".join(block), source=source)
     out = "".join(seg[0] for seg in data[0] or [] if seg and seg[0]).split("\n")
     if len(out) == len(block):
         return [s.strip() for s in out]
     if len(block) == 1:
         return [" ".join(out).strip()]
     middle = len(block) // 2  # переводчик склеил строки — делим пополам
-    return _translate_block(block[:middle]) + _translate_block(block[middle:])
+    return _translate_block(block[:middle], source) + _translate_block(block[middle:], source)
 
 
-def translate_lines(lines: list[str]) -> list[str]:
-    unique = list(dict.fromkeys(s for s in lines if s))  # припевы переводим один раз
-    blocks: list[list[str]] = [[]]
-    size = 0
-    for s in unique:
-        if size + len(s) > CHUNK and blocks[-1]:
-            blocks.append([])
-            size = 0
-        blocks[-1].append(s)
-        size += len(s) + 1
+def translate_lines(lines: list[str], song: str = "en") -> list[str]:
     ru: dict[str, str] = {}
-    for block in blocks:
-        if block:
-            ru.update(zip(block, _translate_block(block)))
+    for code, group in _groups(lines, song).items():
+        for block in _blocks(group, len, CHUNK):
+            ru.update(zip(block, _translate_block(block, code)))
     return [ru.get(s, "") for s in lines]
 
 
-def translate_title(title: str) -> str:
+def translate_title(title: str, song: str = "en") -> str:
     """Название песни; ЗАГЛАВНЫЕ приводим к обычным, иначе переводчик их пропускает."""
-    ru = _translate_block([title.capitalize() if title.isupper() else title])[0]
+    code = langs.line_language(title, song)
+    if code == "ru":
+        return ""
+    ru = _translate_block([title.capitalize() if title.isupper() else title], code)[0]
     return "" if text.plain(ru) == text.plain(title) else ru
 
 
-def translate_words(lines: list[str], words: dict[str, int]) -> dict[str, str]:
+def translate_words(lines: list[str], words: dict[str, int], song: str = "en") -> dict[str, str]:
     """{слово: перевод именно в этой строке}. Все слова песни за несколько запросов."""
-    items = [(w, text.mark_word(lines[i], w)) for w, i in words.items()]
-    blocks: list[list[tuple[str, str]]] = [[]]
-    size = 0
-    for item in items:
-        if size + len(item[1]) > CHUNK and blocks[-1]:
-            blocks.append([])
-            size = 0
-        blocks[-1].append(item)
-        size += len(item[1]) + 1
+    items: dict[str, list[tuple[str, str]]] = {}
+    for w, i in words.items():
+        items.setdefault(langs.line_language(lines[i], song), []).append((w, text.mark_word(lines[i], w)))
+    blocks = [(code, block) for code, group in items.items() for block in _blocks(group, lambda item: len(item[1]), CHUNK)]
 
-    def run(block: list[tuple[str, str]]) -> dict[str, str]:
-        ru = _translate_block([line for _w, line in block]) if block else []
-        return {w: text.marked(s) for (w, _line), s in zip(block, ru)}
+    def run(job: tuple[str, list[tuple[str, str]]]) -> dict[str, str]:
+        code, block = job
+        return {w: text.marked(s) for (w, _line), s in zip(block, _translate_block([line for _w, line in block], code))}
 
     out: dict[str, str] = {}
     with ThreadPoolExecutor(3) as pool:
         for part in pool.map(run, blocks):
             out.update(part)
-    missed = [w for w in words if not out.get(w)]  # метка потерялась: переводим слово само по себе
-    if missed:
-        out.update(zip(missed, (s.strip(" .!?").lower() for s in _translate_block(missed))))
+    for code, group in items.items():
+        missed = [w for w, _ in group if not out.get(w)]  # метка потерялась: переводим слово само по себе
+        if missed:
+            out.update(zip(missed, (s.strip(" .!?").lower() for s in _translate_block(missed, code))))
     return out
 
 
@@ -445,19 +466,20 @@ def _phonetics(word: str) -> tuple[str, str]:
     return ipa, audio[0] if audio else ""
 
 
-def lookup(store: Store, word: str) -> dict:
+def lookup(store: Store, word: str, lang: str = "en") -> dict:
     """Карточка слова: перевод, варианты, определения, примеры, транскрипция."""
-    key = f"word:{word}"
+    key = f"word:{word}" if lang == "en" else f"word:{lang}:{word}"
     if hit := store.cached(key):
         return hit
     with ThreadPoolExecutor(2) as pool:
-        phonetics = pool.submit(_phonetics, word) if " " not in word else pool.submit(lambda: ("", ""))
+        phonetics = pool.submit(_phonetics, word) if lang == "en" and " " not in word else pool.submit(lambda: (langs.reading(word, lang), ""))
         try:
-            card = parse_google_word(word, _google(word, "bd", "md", "ex"))
+            card = parse_google_word(word, _google(word, "bd", "md", "ex", source=lang))
         except (requests.RequestException, ValueError):
-            card = parse_google_word(word, [[[backup_lines([word])[0]]]])
+            card = parse_google_word(word, [[[backup_lines([word], lang)[0]]]])
             card["draft"] = True  # бедная карточка: в кэш не кладём, потом спросим снова
         card["phonetic"], card["audio"] = phonetics.result()
+        card["lang"] = lang
     if not card.get("draft"):
         store.remember(key, card)
     return card
@@ -473,32 +495,34 @@ def russian_base(store: Store, word: str) -> str:
     return hit
 
 
-def in_line(store: Store, word: str, line: str) -> str:
+def in_line(store: Store, word: str, line: str, lang: str = "en") -> str:
     """Что слово значит в этой строке."""
     key = f"line:{word}:{line}"
     if (hit := store.cached(key)) is None:
         try:
-            hit = text.marked(_translate_block([text.mark_word(line, word)])[0])
+            hit = text.marked(_translate_block([text.mark_word(line, word)], lang)[0])
         except requests.RequestException:
-            if not TRANSLATOR.ready():
+            if not offline(lang):
                 raise
-            return local.translate([line], {word: 0})[1].get(word, "")
+            return local.translate([line], {word: 0}, lang)[1].get(word, "")
         store.remember(key, hit)
     return hit
 
 
 # ---------- произношение ----------
 
-def speak(phrase: str, audio: str = "") -> None:
+def speak(phrase: str, audio: str = "", lang: str = "en") -> None:
     """Скачать mp3 (один раз) и проиграть средствами Windows. Вызывать в фоне."""
     name = re.sub(r"[^a-z0-9]+", "-", phrase.lower())[:60].strip("-")
+    if lang != "en" or len(phrase) > 60:  # иначе разные фразы попали бы в один файл
+        name = f"{lang}-{hashlib.sha256(phrase.encode()).hexdigest()[:20]}"
     path: Path = HOME / "audio" / f"{name}.mp3"
     if not path.exists():
         r = None
         if audio:
             r = http.get(audio, timeout=8)
         if r is None or not r.ok:
-            r = http.get(TTS, timeout=10, params={"ie": "UTF-8", "client": "tw-ob", "tl": "en", "q": phrase[:200]})
+            r = http.get(TTS, timeout=10, params={"ie": "UTF-8", "client": "tw-ob", "tl": "en" if lang == "auto" else lang, "q": phrase[:200]})
         r.raise_for_status()
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(r.content)
@@ -507,3 +531,16 @@ def speak(phrase: str, audio: str = "") -> None:
     if mci(f'open "{path}" type mpegvideo alias songlingo', None, 0, None) == 0:
         mci("play songlingo wait", None, 0, None)
         mci("close songlingo", None, 0, None)
+
+
+# ---------- новые версии ----------
+
+def newer_version() -> str:
+    """Номер версии на GitHub, если она новее этой, иначе пусто."""
+    r = http.get(LATEST, timeout=15)
+    r.raise_for_status()
+    latest = r.json()["tag_name"].lstrip("v")
+
+    def parts(version: str) -> list[int]:
+        return [int(n) for n in re.findall(r"\d+", version)]
+    return latest if parts(latest) > parts(VERSION) else ""

@@ -6,9 +6,10 @@ import ctypes
 import random
 import re
 import time
+import webbrowser
 from html import escape
 
-from PySide6.QtCore import QEasingCurve, QPropertyAnimation, QRectF, QSize, Qt, QTimer
+from PySide6.QtCore import QEasingCurve, QEvent, QPropertyAnimation, QRectF, QSize, Qt, QTimer
 from PySide6.QtGui import QColor, QCursor, QIcon, QPainter, QPen
 from PySide6.QtWidgets import (
     QAbstractButton, QButtonGroup, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget,
@@ -16,10 +17,10 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from . import style, text
+from . import VERSION, langs, online, style, text
 from .core import Core, Song
-from .desktop import Hotkey, PlayerButtons, key_name, restyle, state_text
-from .models import SPEECH, TRANSLATOR
+from .desktop import SERVICE_KEYS, Hotkeys, PlayerButtons, VolumeBar, key_name, restyle, state_text
+from .models import PACKS, SPEECH
 from .parts import (
     ElideLabel, FlowWords, IconButton, SongWords, Toggle, WordCard, button, card_html, label,
 )
@@ -58,10 +59,12 @@ class LineRow(QWidget):
         self.page, self.index = page, index
         self.words = FlowWords(23, 700)
         self.words.wordClicked.connect(lambda w, p: page.card.open(w, p, page.song, index))
+        self.sound = label("", 14, muted=True, wrap=True)
         self.ru = label("", 15, muted=True, wrap=True)
         texts = QVBoxLayout()
         texts.setSpacing(1)
         texts.addWidget(self.words)
+        texts.addWidget(self.sound)
         texts.addWidget(self.ru)
         self.repeat = IconButton("repeat", "Повторить строку", lambda: page.core.replay_line(page.song, index), 30, "muted")
         self.save = IconButton("bookmark", "Сохранить фразу", self._save, 30, "muted")
@@ -97,7 +100,10 @@ class LineRow(QWidget):
 
 
 class FocusView(QWidget):
-    """Одна крупная строка посередине: перевод, её сложные слова и переход по строкам."""
+    """Одна крупная строка посередине: перевод, её сложные слова и переход по строкам.
+
+    В режиме «Пропуски» одно слово строки спрятано: его надо расслышать и выбрать из четырёх.
+    """
 
     def __init__(self, page: "LyricsPage"):
         super().__init__()
@@ -106,18 +112,33 @@ class FocusView(QWidget):
         self.counter = label("", 13, muted=True)
         self.line = FlowWords(36, 700, center=True)
         self.line.wordClicked.connect(self._word)
+        self.sound = label("", 17, muted=True, wrap=True)
         self.ru = label("", 20, muted=True, wrap=True)
         self.words = label("", 16, wrap=True)
         self.words.setTextFormat(Qt.RichText)
         self.words.linkActivated.connect(lambda w: self._word(w, QCursor.pos()))
-        for w in (self.counter, self.ru, self.words):
+        for w in (self.counter, self.sound, self.ru, self.words):
             w.setAlignment(Qt.AlignCenter)
+        self._quiz: tuple | None = None        # песня, к которой относятся ответы
+        self.answers: dict[int, bool] = {}     # номер строки: угадано ли
+        self.choices = QWidget()
+        choices = QHBoxLayout(self.choices)
+        choices.setContentsMargins(0, 0, 0, 0)
+        choices.setSpacing(10)
+        choices.addStretch()
+        self.options: list[QPushButton] = []
+        for n in range(4):
+            b = button("", lambda n=n: self._choose(n))
+            choices.addWidget(b)
+            self.options.append(b)
+        choices.addStretch()
         row = QHBoxLayout()
         row.setSpacing(8)
         row.addStretch()
         self.save = IconButton("bookmark", "Сохранить фразу", self._save, 40)
         self.repeat = IconButton("repeat", "Повторить строку", self._repeat, 40)
-        for b in (IconButton("up", "Предыдущая строка", lambda: self.step(-1), 40), self.repeat, self.save,
+        self.loop = IconButton("loop", "", self._loop, 40)
+        for b in (IconButton("up", "Предыдущая строка", lambda: self.step(-1), 40), self.repeat, self.loop, self.save,
                   IconButton("down", "Следующая строка", lambda: self.step(1), 40)):
             row.addWidget(b)
         row.addStretch()
@@ -125,7 +146,7 @@ class FocusView(QWidget):
         box.setContentsMargins(12, 0, 12, 24)
         box.setSpacing(14)
         box.addStretch(2)
-        for w in (self.counter, self.line, self.ru, self.words):
+        for w in (self.counter, self.line, self.sound, self.ru, self.choices, self.words):
             box.addWidget(w)
         box.addSpacing(10)
         box.addLayout(row)
@@ -139,21 +160,73 @@ class FocusView(QWidget):
         self.index = index = max((i for i in filled if i <= index), default=filled[0])
         line = song.lines[index]
         self.counter.setText(f"{filled.index(index) + 1} из {len(filled)}")
-        self.line.set_text(line, self.page.core.store.known())
+        hidden = self._hidden(song, index) if self.page.core.store.get("view") == "gaps" else ""
+        asking = bool(hidden) and index not in self.answers
+        self.line.set_text(langs.hide(line, hidden) if asking else line, self.page.core.store.known(), song.lang)
         self.ru.setText(song.ru[index])
-        here = [w for w in dict.fromkeys(text.words_of(line)) if text.is_useful(w)] if song.english else []
+        sound = song.sound[index] if self.page.core.store.get("show_sound") and not asking else ""
+        self.sound.setText(sound)
+        self.sound.setVisible(bool(sound))
+        self._ask(song, index, hidden, asking)
+        here = [w for w in dict.fromkeys(langs.line_words(line, song.lang)) if langs.is_useful(w)] if not asking else []
         color, muted = P.accent.name(), P.muted.name()
         self.words.setText(" &nbsp;&nbsp; ".join(
             f"<a href='{w}' style='color:{color};text-decoration:none'>{w}</a>"
             f" <span style='color:{muted}'>{escape(song.words_ru.get(w, ''))}</span>" for w in here[:6]))
-        self.repeat.setEnabled(self.page.live() and bool(song.times) and self.page.core.playback.can_seek)
+        can = self.page.live() and bool(song.times) and self.page.core.playback.can_seek
+        self.repeat.setEnabled(can)
+        self.loop.setEnabled(can)
+        on = bool(self.page.core.loop)
+        self.loop.set_icon("loop", "accent" if on else "text")
+        self.loop.setToolTip("Отпустить строку" if on else "Повторять строку по кругу")
         saved = self.page.core.store.has_phrase(line)
         self.save.set_icon("check" if saved else "bookmark", "accent" if saved else "text")
+
+    # --- пропуски ---
+    def _hidden(self, song: Song, index: int) -> str:
+        """Какое слово спрятать в этой строке. Пусто, если прятать нечего или не из чего выбирать."""
+        quiz = (song.key, len(song.lines) if not song.heard else 0)
+        if self._quiz != quiz:
+            self._quiz, self.answers = quiz, {}
+        useful = song.useful_words()
+        here = [w for w in dict.fromkeys(langs.line_words(song.lines[index], song.lang)) if langs.is_useful(w)]
+        return random.Random(f"{song.key}{index}").choice(here) if here and len(useful) >= 4 else ""
+
+    def _ask(self, song: Song, index: int, hidden: str, asking: bool) -> None:
+        self.choices.setVisible(asking)
+        if self.page.core.store.get("view") != "gaps":
+            return
+        if self.answers:
+            self.counter.setText(f"{self.counter.text()}  ·  угадано {sum(self.answers.values())} из {len(self.answers)}")
+        self._answer = hidden
+        if asking:
+            chance = random.Random(f"{song.key}{index}options")
+            others = [w for w in song.useful_words() if w != hidden and w not in langs.line_words(song.lines[index], song.lang)]
+            shown = chance.sample(others, min(3, len(others))) + [hidden]
+            chance.shuffle(shown)
+            for b, word in zip(self.options, shown + [""] * 4):
+                b.setText(word)
+                b.setVisible(bool(word))
+
+    def _choose(self, n: int) -> None:
+        self.answers[self.index] = self.options[n].text() == self._answer
+        right = self.answers[self.index]
+        self.show_line(self.index)
+        color = P.accent.name() if right else P.text.name()
+        said = "Верно" if right else "Не угадал, здесь было"
+        ru = escape(self.page.song.words_ru.get(self._answer, ""))
+        self.words.setText(f"{said}: <a href='{escape(self._answer)}' style='color:{color};text-decoration:none'><b>{escape(self._answer)}</b></a>"
+                           f" <span style='color:{P.muted.name()}'>{ru}</span>")
+
+    def _loop(self) -> None:
+        self.page.core.toggle_loop(self.page.song, self.index)
+        self.show_line(self.index)
 
     def step(self, by: int) -> None:
         song = self.page.song
         filled = [i for i, s in enumerate(song.lines) if s]
         target = filled[max(0, min(len(filled) - 1, filled.index(self.index) + by))]
+        self.page.core.stop_loop()
         if self.page.live() and song.times and self.page.core.playback.can_seek:
             self.page.core.replay_line(song, target)
         self.show_line(target)
@@ -192,6 +265,7 @@ class LyricsPage(Page):
         names.addWidget(self.artist)
         names.addStretch()
         self.buttons = PlayerButtons(core, 40)
+        self.volume = VolumeBar(core, 36, 84)
         self.star = IconButton("star", "В любимые песни", self._star, 40)
         self.back = button("К текущей песне", self.show_live, chip=True)
         top = QHBoxLayout()
@@ -201,13 +275,15 @@ class LyricsPage(Page):
         top.addWidget(self.back)
         top.addWidget(self.star)
         top.addLayout(self.buttons)
+        top.addWidget(self.volume)
 
         self.views: dict[str, QPushButton] = {}
         self.bar = QWidget()
         bar = QHBoxLayout(self.bar)
         bar.setContentsMargins(0, 0, 0, 0)
         bar.setSpacing(6)
-        for view, name, tip in (("text", "Весь текст", "Все строки сразу"), ("focus", "Фокус", "Одна крупная строка")):
+        for view, name, tip in (("text", "Весь текст", "Все строки сразу"), ("focus", "Фокус", "Одна крупная строка"),
+                                ("gaps", "Пропуски", "Угадай на слух спрятанное слово")):
             b = button(name, lambda v=view: self._view(v), chip=True)
             b.setCheckable(True)
             b.setToolTip(tip)
@@ -223,9 +299,13 @@ class LyricsPage(Page):
         sync = QHBoxLayout(self.sync)
         sync.setContentsMargins(0, 0, 0, 0)
         sync.setSpacing(6)
-        sync.addWidget(label("Сдвиг текста", 13, muted=True))
-        sync.addWidget(button("−0,5 с", lambda: core.shift(-0.5), chip=True))
-        sync.addWidget(button("+0,5 с", lambda: core.shift(0.5), chip=True))
+        self.sync_name = label("Сдвиг текста", 13, muted=True)
+        sync.addWidget(self.sync_name)
+        for sign, by, tip in (("−0,5 с", -0.5, "Текст спешит: показывать строки позже"),
+                              ("+0,5 с", 0.5, "Текст отстаёт: показывать строки раньше")):
+            b = button(sign, lambda by=by: core.shift(by), chip=True)
+            b.setToolTip(tip)
+            sync.addWidget(b)
         bar.addWidget(self.sync)
         self.asking = False  # человек сам ищет песню
 
@@ -235,7 +315,7 @@ class LyricsPage(Page):
         hint.setSpacing(10)
         self.note = label("", 13, muted=True, wrap=True)
         self.note_listen = button("", core.finder.allow_words, chip=True)
-        self.note_translate = button("", core.offline_translator, chip=True)
+        self.note_translate = button("", self._offline, chip=True)
         hint.addWidget(self.note, 1)
         hint.addWidget(self.note_translate)
         hint.addWidget(self.note_listen)
@@ -304,12 +384,23 @@ class LyricsPage(Page):
         box.addLayout(middle, 1)
 
         core.lineChanged.connect(self._on_line)
-        core.playbackChanged.connect(self.buttons.refresh)
+        core.playbackChanged.connect(self._playback)
         core.modelChanged.connect(self._model)
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         self.side.setFixedWidth(320 if self.width() > 780 else 250)
+        self.sync_name.setVisible(self.width() > 860)  # в узком окне хватит кнопок
+
+    def _playback(self) -> None:
+        self.buttons.refresh()
+        self.volume.refresh()
+        if self.stack.currentWidget() is self.focus and self.song and self.song.state == "ready":
+            self.focus.show_line(self.focus.index)
+
+    def _offline(self) -> None:
+        if self.song and self.core.pack_for(self.song):
+            self.core.offline_translator(self.song.lang)
 
     def live(self) -> bool:
         return self.archive is None
@@ -349,14 +440,18 @@ class LyricsPage(Page):
         self.bar.setVisible((ready or bool(tracks)) and not self.asking)
         for b in (*self.views.values(), self.wrong):
             b.setVisible(ready)
+        self.views["gaps"].setVisible(ready and song.foreign)
         self.playlist.setVisible(bool(tracks))
         self.playlist.setText(f"Песня {core.finder.item + 1} из {len(tracks)}")
+        self.buttons.refresh()
         view = core.store.get("view")
+        if view == "gaps" and song and not song.foreign:
+            view = "focus"  # в русской песне прятать нечего
         for name, chip in self.views.items():
             chip.setChecked(name == view)
         self.back.setVisible(not self.live())
         self.words.show_song(song)
-        self.side.setVisible(ready and song.english and not self.asking)
+        self.side.setVisible(ready and song.foreign and not self.asking and view != "gaps")  # там были бы ответы
         self.sync.setVisible(bool(self.live() and song and song.times and not song.heard))
         self._notes(song if ready and not self.asking else None)
 
@@ -383,8 +478,8 @@ class LyricsPage(Page):
             self.action.setText("Попробовать ещё раз" if state == "error" else f"Открыть {core.player_name}")
             return
         self._build(song)
-        self.stack.setCurrentIndex(2 if view == "focus" else 0)
-        if view == "focus":
+        self.stack.setCurrentIndex(0 if view == "text" else 2)
+        if view != "text":
             synced = self.live() and song.times
             self.focus.show_line(core.line if synced else max(0, self.focus.index))
 
@@ -400,21 +495,23 @@ class LyricsPage(Page):
             if not song.times:
                 said += (" Слушаю, чтобы найти нужную строку." if self.core.finder.words_on() else
                          " Наведи на строку, которая звучит, и нажми на прицел.")
-        silent = bool(song and song.english and song.waiting and not any(song.ru))
+        pack = self.core.pack_for(song)
+        silent = bool(song and song.foreign and song.waiting and not any(song.ru))
         if silent:
             said += " Онлайн-переводчики просят подождать: русский текст появится, когда они ответят."
         self.hint.setVisible(bool(said))
         self.note.setText(said.strip())
-        self.note_translate.setVisible(silent and not TRANSLATOR.ready())
+        self.note_translate.setVisible(bool(silent and pack and not pack.ready()))
         self.note_listen.setVisible(bool(live and song and song.guide and not song.times and not self.core.finder.words_on()))
         self._model()
 
     def _model(self) -> None:
-        for b, model, name in ((self.listen, SPEECH, "Записывать слова на слух"),
-                               (self.note_listen, SPEECH, "Записывать слова на слух"),
-                               (self.note_translate, TRANSLATOR, "Переводить на компьютере")):
-            b.setText(model.label(name))
-            b.setEnabled(model.share is None)
+        for b in (self.listen, self.note_listen):
+            b.setText(SPEECH.label("Записывать слова на слух"))
+            b.setEnabled(SPEECH.share is None)
+        if pack := self.core.pack_for(self.song):
+            self.note_translate.setText(pack.label("Переводить на компьютере"))
+            self.note_translate.setEnabled(not pack.busy)
 
     def _playlist(self) -> None:
         finder, menu = self.core.finder, QMenu(self)
@@ -474,7 +571,7 @@ class LyricsPage(Page):
             self.core.open_player()
 
     def _build(self, song: Song) -> None:
-        built = (song.key, song.heard or len(song.lines), song.title)
+        built = (song.key, song.heard or tuple(song.lines), song.title)
         if built != self._built or any(i >= len(song.lines) for i in self._rows):
             self._built = built
             while self.rows_box.count():
@@ -491,8 +588,11 @@ class LyricsPage(Page):
                 self._rows[i] = LineRow(self, i, line)
                 self.rows_box.insertWidget(self.rows_box.count() - 1, self._rows[i])
         known = self.core.store.known()
+        sounds = self.core.store.get("show_sound")
         for i, row in self._rows.items():
-            row.words.set_text(song.lines[i], known)
+            row.words.set_text(song.lines[i], known, song.lang)
+            row.sound.setText(song.sound[i] if sounds else "")
+            row.sound.setVisible(bool(row.sound.text()))
             row.ru.setText(song.ru[i])
             row.ru.setVisible(bool(song.ru[i]))
         self._colors()
@@ -727,7 +827,7 @@ class WordsPage(Page):
     def _speak(self) -> None:
         if self.item:
             is_word = self.mode == "words"
-            self.core.speak(self.item["word" if is_word else "line"])
+            self.core.speak(self.item["word" if is_word else "line"], "", self.item["info"].get("lang", "en") if is_word else "")
 
     def _delete(self) -> None:
         if self.item:
@@ -773,7 +873,7 @@ class SongsPage(Page):
         known = self.core.store.known()
         rows = []
         for s in songs:
-            mine = len(text.song_words(s["lyrics"]["lines"]).keys() & known)
+            mine = len({w for line in s["lyrics"]["lines"] for w in text.words_of(line)} & known) if known else 0
             ru = s["lyrics"].get("title_ru")
             notes = [s["artist"], ru, f"слов в словаре: {mine}" if mine else "",
                      "" if s["lyrics"]["lines"] else "текста нет в базе"]
@@ -836,7 +936,7 @@ class TrainPage(Page):
         self.context = label("", 16, muted=True, wrap=True)
         self.answer = label("", 20, 600, wrap=True)
         self.answer.setProperty("accent", True)
-        self.input = QLineEdit(placeholderText="Впиши слово по-английски")
+        self.input = QLineEdit(placeholderText="Впиши слово из песни")
         self.input.returnPressed.connect(self._typed)
         self.options = QWidget()
         grid = QGridLayout(self.options)
@@ -994,7 +1094,7 @@ class TrainPage(Page):
 
     def _speak(self) -> None:
         if self.word:
-            self.core.speak(self.word["word"], self.word["info"].get("audio", ""))
+            self.core.speak(self.word["word"], self.word["info"].get("audio", ""), self.word["info"].get("lang", "en"))
 
 
 # ---------- настройки ----------
@@ -1030,56 +1130,63 @@ class Swatch(QAbstractButton):
 class KeyButton(QPushButton):
     """Нажми и набери сочетание: запоминается физическая клавиша, поэтому раскладка не важна."""
 
-    def __init__(self, core: Core, hotkey: Hotkey):
-        super().__init__(key_name(core.store.get("widget_key")))
-        self.core, self.hotkey, self.waiting = core, hotkey, False
+    def __init__(self, core: Core, hotkeys: Hotkeys, name: str):
+        super().__init__(key_name(core.store.get(name)))
+        self.core, self.hotkeys, self.name, self.waiting = core, hotkeys, name, False
         self.setProperty("chip", True)
         self.setCursor(Qt.PointingHandCursor)
-        self.setMinimumWidth(150)
+        self.setMinimumWidth(170)
         self.clicked.connect(self._wait)
 
     def _wait(self) -> None:
         self.waiting = True
-        self.hotkey.release()  # иначе прежнее сочетание перехватит нажатие
+        self.hotkeys.release()  # иначе прежние сочетания перехватят нажатие
         self.setText("Нажми сочетание…")
         self.setFocus()
 
-    def _done(self, content: str | None = None) -> None:
+    def _done(self, content: str = "") -> None:
         self.waiting = False
-        self.hotkey.assign(self.core.store.get("widget_key"))
-        self.setText(content or key_name(self.core.store.get("widget_key")))
+        self.hotkeys.assign_all(self.core.store)
+        self.setText(content or key_name(self.core.store.get(self.name)))
+        self.core.widgetChanged.emit()  # подсказки с сочетанием
 
     def focusOutEvent(self, event) -> None:
         if self.waiting:
             self._done()
         super().focusOutEvent(event)
 
-    def keyPressEvent(self, event) -> None:
-        if not self.waiting:
-            super().keyPressEvent(event)
-            return
-        if event.key() == Qt.Key_Escape:
-            self._done()
-            return
+    def event(self, event) -> bool:
+        if self.waiting and event.type() in (QEvent.ShortcutOverride, QEvent.KeyPress):
+            event.accept()  # Tab, пробел и стрелки тоже наши, а не для перехода между кнопками
+            if event.type() == QEvent.KeyPress:
+                self._pressed(event)
+            return True
+        return super().event(event)
+
+    def _pressed(self, event) -> None:
         code, held = event.nativeVirtualKey(), event.modifiers()
         mods = sum(bit for bit, flag in ((2, Qt.ControlModifier), (1, Qt.AltModifier), (4, Qt.ShiftModifier))
                    if held & flag)
-        if not (0x30 <= code <= 0x5A or 0x70 <= code <= 0x87):
-            return  # пока зажаты только Ctrl, Alt или Shift
-        if not mods & 3:
-            self.setText("Нужен Ctrl или Alt")
-            return
-        old = self.core.store.get("widget_key")
-        if self.hotkey.assign([mods, code]):
-            self.core.store.set("widget_key", [mods, code])
+        if event.key() == Qt.Key_Escape:
             self._done()
+        elif not mods and code in (0x08, 0x2E):  # Backspace или Delete без Ctrl и Alt
+            self.core.store.set(self.name, None)
+            self._done()
+        elif code in SERVICE_KEYS:
+            pass  # пока зажаты только Ctrl, Alt или Shift
+        elif not mods & 3:
+            self.setText("Нужен Ctrl или Alt")
         else:
-            self.core.store.set("widget_key", old)
-            self._done(f"{key_name([mods, code])} занято")
+            others = [n for n, _ in self.hotkeys.actions if n != self.name]
+            if any(self.core.store.get(n) == [mods, code] for n in others) or not self.hotkeys.assign(self.name, [mods, code]):
+                self._done(f"{key_name([mods, code])} занято")
+            else:
+                self.core.store.set(self.name, [mods, code])
+                self._done()
 
 
 class SettingsPage(Page):
-    def __init__(self, core: Core, hotkey: Hotkey):
+    def __init__(self, core: Core, hotkeys: Hotkeys):
         super().__init__(core)
         store = core.store
         body = QWidget()
@@ -1114,11 +1221,29 @@ class SettingsPage(Page):
             widget_box, "Поверх всех окон", "Если выключить, другие окна могут закрывать виджет",
             Toggle(store.get("widget_mode") == "top",
                    lambda on: self._set("widget_mode", "top" if on else "desktop", core.widgetChanged)))
-        self._row(widget_box, "Показать или скрыть клавишами", "Работает в любой программе. Нажми, чтобы поменять",
-                  KeyButton(core, hotkey))
         self._slider(widget_box, "Размер", "scale", 80, 150)
         self._slider(widget_box, "Непрозрачность", "opacity", 40, 100)
         box.addWidget(widget)
+
+        keys, keys_box = panel()
+        keys_box.addWidget(label("Горячие клавиши", 16, 700))
+        keys_box.addWidget(label("Работают в любой программе. Нажми на кнопку и набери сочетание с Ctrl или Alt: подойдут буквы, "
+                                 "цифры, знаки и F1–F12. Убрать сочетание: Delete.", 13, muted=True, wrap=True))
+        for title, name in (("Показать или скрыть виджет", "widget_key"), ("Играть или пауза", "play_key"),
+                            ("Повторить строку", "repeat_key"), ("Сохранить фразу", "save_key")):
+            self._row(keys_box, title, "", KeyButton(core, hotkeys, name))
+        box.addWidget(keys)
+
+        tongues, tongues_box = panel()
+        tongues_box.addWidget(label("Перевод", 16, 700))
+        self.offline = button("", core.offline_translator, chip=True)
+        self._row(tongues_box, "Запасной переводчик", "Английский без интернета, когда онлайн-переводчик просит подождать",
+                  self.offline)
+        self.offline_other = button("", self._languages, chip=True)
+        self._row(tongues_box, "Другие языки без интернета", "Корейский, японский, китайский, испанский, французский, немецкий, "
+                  "итальянский. Онлайн переводятся и остальные", self.offline_other)
+        self._toggle(tongues_box, "Чтение латиницей", "Под строками на корейском и китайском", "show_sound", core.songChanged)
+        box.addWidget(tongues)
 
         other, other_box = panel()
         other_box.addWidget(label("Поведение", 16, 700))
@@ -1131,15 +1256,20 @@ class SettingsPage(Page):
         self.words_toggle = self._row(
             other_box, "Записывать слова на слух", f"Если текста песни нет нигде. Один раз скачает {SPEECH.mb} МБ",
             Toggle(store.get("by_words"), self._by_words))
-        self.offline = button("", core.offline_translator, chip=True)
-        self._row(other_box, "Запасной переводчик", "Работает без интернета, когда онлайн-переводчик просит подождать",
-                  self.offline)
         core.modelChanged.connect(self.refresh)
         self._row(other_box, "Запускать вместе с Windows", "Сразу в трей, без окна",
                   Toggle(store.get("autostart"), core.set_autostart))
         self.shortcut = button("Создать", self._shortcut, chip=True)
         self._row(other_box, "Ярлык на рабочем столе", "", self.shortcut)
         box.addWidget(other)
+
+        about, about_box = panel()
+        about_box.addWidget(label(f"SongLingo {VERSION}", 16, 700))
+        self.update_button = button("Проверить", self._update, chip=True)
+        self._row(about_box, "Новая версия", "Словарь при обновлении сохраняется", self.update_button)
+        self._toggle(about_box, "Сообщать о новых версиях", "Раз в день спрашивает у GitHub номер последней", "check_updates")
+        core.updateFound.connect(self._update_state)
+        box.addWidget(about)
         box.addStretch()
 
         scroll = QScrollArea()
@@ -1157,8 +1287,36 @@ class SettingsPage(Page):
             toggle.setChecked(value)
             toggle.blockSignals(False)
             toggle.update()
-        self.offline.setText("Готов" if TRANSLATOR.ready() else TRANSLATOR.label("Включить"))
-        self.offline.setEnabled(TRANSLATOR.share is None and not TRANSLATOR.ready())
+        english, busy = PACKS["en"], next((p for code, p in PACKS.items() if code != "en" and p.models[0].share is not None), None)
+        self.offline.setText("Готов" if english.ready() else english.label("Включить"))
+        self.offline.setEnabled(not english.busy and not english.ready())
+        ready = sum(p.ready() for code, p in PACKS.items() if code != "en")
+        self.offline_other.setText(busy.label("") if busy else f"Готово: {ready}" if ready else "Выбрать")
+
+    def _languages(self) -> None:
+        menu = QMenu(self)
+        for code, pack in PACKS.items():
+            if code != "en":
+                name = langs.NAMES[code]
+                action = menu.addAction(f"{name}: готов" if pack.ready() else pack.label(name),
+                                        lambda code=code: self.core.offline_translator(code))
+                action.setEnabled(not pack.ready() and not pack.busy)
+        menu.exec(self.offline_other.mapToGlobal(self.offline_other.rect().bottomLeft()))
+
+    def _update_state(self) -> None:
+        self.update_button.setText(f"Скачать {self.core.newer}" if self.core.newer else "Проверить")
+
+    def _update(self) -> None:
+        if self.core.newer:
+            webbrowser.open(online.RELEASES)
+            return
+
+        def done(version: str | None) -> None:
+            self.update_button.setEnabled(True)
+            self.update_button.setText("GitHub не ответил" if version is None else f"Скачать {version}" if version else "Стоит последняя")
+        self.update_button.setEnabled(False)
+        self.update_button.setText("Проверяю…")
+        self.core.look_for_update(done)
 
     def _set(self, key: str, value, signal=None) -> None:
         self.core.store.set(key, value)
@@ -1214,7 +1372,7 @@ class MainWindow(QWidget):
     PAGES = (("now", "lyrics", "Сейчас играет"), ("words", "book", "Словарь"), ("train", "cards", "Тренировка"),
              ("songs", "disc", "Песни"), ("settings", "settings", "Настройки"))
 
-    def __init__(self, core: Core, card: WordCard, hotkey: Hotkey):
+    def __init__(self, core: Core, card: WordCard, hotkeys: Hotkeys):
         super().__init__()
         self.core = core
         self.setObjectName("root")
@@ -1229,7 +1387,7 @@ class MainWindow(QWidget):
         self.lyrics = LyricsPage(core, card)
         self.pages: dict[str, Page] = {
             "now": self.lyrics, "words": WordsPage(core), "train": TrainPage(core),
-            "songs": SongsPage(core, self._open_song), "settings": SettingsPage(core, hotkey)}
+            "songs": SongsPage(core, self._open_song), "settings": SettingsPage(core, hotkeys)}
         self.stack = QStackedWidget()
         side = QWidget()
         side.setObjectName("side")

@@ -4,7 +4,7 @@ from __future__ import annotations
 import difflib
 import re
 
-WORD = re.compile(r"[A-Za-z]+(?:['’][A-Za-z]+)*['’]?")
+WORD = re.compile(r"[^\W\d_]+(?:['’][^\W\d_]+)*['’]?")
 STAMP = re.compile(r"\[(\d+):(\d+(?:\.\d+)?)\]")
 NOISE = re.compile(
     r"\s*[\(\[][^\)\]]*(?:feat|ft\.|with|remaster|version|live|remix|edit|from|официал)[^\)\]]*[\)\]]"
@@ -248,15 +248,6 @@ def is_english(lines: list[str]) -> bool:
     return latin > 0.6 and hints > 0.06
 
 
-def song_words(lines: list[str]) -> dict[str, int]:
-    """Все разные слова песни по порядку: {слово: номер строки, где оно впервые звучит}."""
-    where: dict[str, int] = {}
-    for i, line in enumerate(lines):
-        for w in words_of(line):
-            where.setdefault(w, i)
-    return where
-
-
 def is_useful(word: str) -> bool:
     """Стоит ли учить: не самое простое, не междометие и не ругательство."""
     return len(word) > 2 and word not in BASIC and not RUDE.search(word) and not re.fullmatch(r"(.)\1+|(\w\w)\2+", word)
@@ -267,7 +258,8 @@ def mark_word(line: str, word: str) -> str:
     for m in WORD.finditer(line):
         if normalize(m.group()) == word:
             return f"{line[:m.start()]}<a>{m.group()}</a>{line[m.end():]}"
-    return f"<a>{word}</a>"
+    at = line.lower().find(word)  # в японском и китайском слова не отделены пробелами
+    return f"{line[:at]}<a>{line[at:at + len(word)]}</a>{line[at + len(word):]}" if at >= 0 else f"<a>{word}</a>"
 
 
 def marked(translation: str) -> str:

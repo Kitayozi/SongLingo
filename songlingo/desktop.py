@@ -7,7 +7,9 @@ from ctypes import wintypes
 
 from PySide6.QtCore import QAbstractNativeEventFilter, QPoint, Qt, QTimer
 from PySide6.QtGui import QCursor, QGuiApplication, QIcon, QPainter
-from PySide6.QtWidgets import QApplication, QHBoxLayout, QLabel, QMenu, QSystemTrayIcon, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (
+    QApplication, QHBoxLayout, QLabel, QMenu, QSlider, QSystemTrayIcon, QToolTip, QVBoxLayout, QWidget,
+)
 
 from . import style
 from .core import Core, Song
@@ -68,6 +70,8 @@ class PlayerButtons(QHBoxLayout):
         super().__init__()
         self.core = core
         self.setSpacing(2)
+        self.shuffle = IconButton("shuffle", "", core.toggle_shuffle, size, "muted")
+        self.addWidget(self.shuffle)
         self.toggle = IconButton("play", "Играть или пауза", lambda: core.command("toggle"), size)
         self.addWidget(IconButton("prev", "Предыдущая песня", lambda: core.command("prev"), size))
         self.addWidget(self.toggle)
@@ -76,6 +80,92 @@ class PlayerButtons(QHBoxLayout):
 
     def refresh(self) -> None:
         self.toggle.set_icon("pause" if self.core.playback.playing else "play")
+        on = bool(self.core.shuffle)
+        self.shuffle.setVisible(self.core.can_shuffle())
+        self.shuffle.set_icon("shuffle", "accent" if on else "muted")
+        self.shuffle.setToolTip("Играть по порядку" if on else "Перемешать песни")
+
+
+class VolumeBar(QWidget):
+    """Громкость плеера, а не всего компьютера. Пока плеер не звучал, ползунка нет: Windows о нём ещё не знает."""
+
+    def __init__(self, core: Core, size: int = 32, width: int = 0):
+        super().__init__()
+        self.core, self._loud = core, 50
+        self.mute = IconButton("speaker", "", self._mute, size, "muted")
+        self.slider = QSlider(Qt.Horizontal)
+        self.slider.setRange(0, 100)
+        self.slider.setAccessibleName("Громкость")
+        self.slider.setFocusPolicy(Qt.TabFocus)
+        if width:
+            self.slider.setFixedWidth(width)
+        self.slider.valueChanged.connect(self._moved)
+        box = QHBoxLayout(self)
+        box.setContentsMargins(0, 0, 0, 0)
+        box.setSpacing(4)
+        box.addWidget(self.mute)
+        box.addWidget(self.slider, 1)
+        self._poll = QTimer(self, interval=1000)  # громкость могли поменять в самом плеере или в микшере
+        self._poll.timeout.connect(self.refresh)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self.refresh()
+        self._poll.start()
+
+    def hideEvent(self, event) -> None:
+        self._poll.stop()
+        super().hideEvent(event)
+
+    def refresh(self) -> None:
+        if self.slider.isSliderDown():
+            return
+        value = self.core.get_volume()
+        for w in (self.mute, self.slider):
+            w.setEnabled(value is not None)
+        self._show(value or 0)
+
+    def _show(self, value: int) -> None:
+        self.slider.blockSignals(True)
+        self.slider.setValue(value)
+        self.slider.blockSignals(False)
+        known = self.slider.isEnabled()
+        self.mute.set_icon("speaker" if value else "mute")
+        self.mute.setToolTip("Включи песню, и здесь можно будет менять её громкость" if not known else
+                             "Выключить звук плеера" if value else "Вернуть звук")
+        self.slider.setToolTip(f"Громкость плеера: {value}%" if known else "")
+
+    def _moved(self, value: int) -> None:
+        self.core.set_volume(value)
+        self._show(value)
+
+    def _mute(self) -> None:
+        value = self.slider.value()
+        if value:
+            self._loud = value
+        self._moved(0 if value else self._loud)
+
+    def wheelEvent(self, event) -> None:
+        if self.slider.isEnabled():
+            self.slider.setValue(self.slider.value() + (5 if event.angleDelta().y() > 0 else -5))
+        event.accept()
+
+
+class VolumePopup(Card):
+    """Ползунок громкости, который открывается из виджета."""
+
+    def __init__(self, core: Core):
+        super().__init__(Qt.Popup, radius=12)
+        box = QHBoxLayout(self)
+        box.setContentsMargins(8, 6, 14, 6)
+        self.bar = VolumeBar(core, 30, 150)
+        box.addWidget(self.bar)
+
+    def open(self, button: QWidget) -> None:
+        self.bar.mute.restyle()
+        self.adjustSize()
+        self.place(button.mapToGlobal(QPoint(0, button.height() + 4)), above=button.height() + 8)
+        self.show()
 
 
 class DesktopWidget(Card):
@@ -117,7 +207,10 @@ class DesktopWidget(Card):
         self.player = button("", core.open_player, chip=True)
 
         self.buttons = PlayerButtons(core, 30)
-        self.repeat = IconButton("repeat", "Повторить строку", lambda: core.replay_line(core.song, core.line), 30)
+        self.sound = label("", 13, muted=True, wrap=True)
+        self.repeat = IconButton("repeat", "Повторить строку", self._repeat, 30)
+        self.loud = IconButton("speaker", "Громкость (или колесо мыши над виджетом)", self._volume, 30)
+        self.popup = VolumePopup(core)
         self.save = IconButton("bookmark", "Сохранить фразу", self._save, 30)
         self.bottom = QWidget()
         bottom = QHBoxLayout(self.bottom)
@@ -125,6 +218,7 @@ class DesktopWidget(Card):
         bottom.setSpacing(8)
         bottom.addLayout(self.buttons)
         bottom.addWidget(Progress(core), 1)
+        bottom.addWidget(self.loud)
         bottom.addWidget(self.repeat)
         bottom.addWidget(self.save)
 
@@ -133,6 +227,7 @@ class DesktopWidget(Card):
         box.setSpacing(6)
         box.addLayout(top)
         box.addWidget(self.line)
+        box.addWidget(self.sound)
         box.addWidget(self.ru)
         box.addWidget(self.player, 0, Qt.AlignLeft)
         box.addStretch()
@@ -140,7 +235,7 @@ class DesktopWidget(Card):
 
         core.songChanged.connect(self.refresh)
         core.lineChanged.connect(self._on_line)
-        core.playbackChanged.connect(self.buttons.refresh)
+        core.playbackChanged.connect(self._playback)
         core.wordsChanged.connect(self.refresh)
         core.styleChanged.connect(self.apply_style)
         core.widgetChanged.connect(self.apply_mode)
@@ -157,6 +252,7 @@ class DesktopWidget(Card):
         self.setMinimumHeight(60 if compact else round(150 * k))
         self.line.set_size(22 * k)
         self.ru.setStyleSheet(f"font-size: {round(15 * k)}px;")
+        self.sound.setStyleSheet(f"font-size: {round(13 * k)}px;")
         on_top = store.get("widget_mode") == "top"
         self.pin.set_icon("pin-on" if on_top else "pin", "accent" if on_top else "muted")
         self.pin.setToolTip("Поверх всех окон. Нажми, чтобы открепить" if on_top else "Закрепить поверх всех окон")
@@ -165,6 +261,11 @@ class DesktopWidget(Card):
         self.bottom.setVisible(not compact)
         restyle(self)
         self.refresh()
+
+    def _playback(self) -> None:
+        self.buttons.refresh()
+        self.repeat.set_icon("loop" if self.core.loop else "repeat", "accent" if self.core.loop else "text")
+        self.repeat.setToolTip("Строка повторяется по кругу. Нажми, чтобы отпустить" if self.core.loop else "Повторить строку")
 
     def _show_track(self) -> None:
         track, song = self.core.track, self.core.song
@@ -176,6 +277,7 @@ class DesktopWidget(Card):
     def refresh(self) -> None:
         core, song = self.core, self.core.song
         self._show_track()
+        self._playback()
         self.player.setText(f"Открыть {core.player_name}")
         self.player.setVisible(core.track is None and not core.store.get("widget_compact"))
         self.save.setEnabled(False)
@@ -184,11 +286,9 @@ class DesktopWidget(Card):
             if word:
                 self._text(word["line"] or word["word"], f"{word['word']} — {word['translation']}")
             else:
-                self._text("", "Включи песню на английском, и здесь появится её текст с переводом.")
+                self._text("", "Включи песню, и здесь появится её текст с переводом.")
         elif song.state != "ready":
             self._text("", state_text(song))
-        elif not song.english:
-            self._text("", "Песня не на английском. Текст можно открыть в окне SongLingo.")
         elif not song.times:
             self._text("", "Жду, когда услышу знакомую строку…" if song.guide and core.finder.words_on() else
                        "Текст есть, но без привязки ко времени. Открой его в окне SongLingo.")
@@ -197,7 +297,7 @@ class DesktopWidget(Card):
 
     def _on_line(self, index: int) -> None:
         song = self.core.song
-        if not song or not song.english or not song.times:
+        if not song or song.state != "ready" or not song.times:
             return
         if index < 0:
             self._text("", "Сейчас начнётся текст…")
@@ -205,22 +305,25 @@ class DesktopWidget(Card):
             upcoming = next((i for i in range(index, len(song.lines)) if song.lines[i]), -1)
             self._text("♪", song.ru[upcoming] if upcoming >= 0 else "")
         else:
-            self._text(song.lines[index], song.ru[index] or ("Перевод появится чуть позже…" if song.waiting else ""))
+            self._text(song.lines[index], song.ru[index] or ("Перевод появится чуть позже…" if song.waiting and song.foreign else ""),
+                       song.sound[index] if self.core.store.get("show_sound") else "", song.lang)
         on_line = 0 <= index and bool(song.lines[index])
         self.save.setEnabled(on_line)
         self.repeat.setEnabled(on_line and self.core.playback.can_seek)
         saved = on_line and self.core.store.has_phrase(song.lines[index])
         self.save.set_icon("check" if saved else "bookmark", "accent" if saved else "text")
 
-    def _text(self, line: str, ru: str) -> None:
+    def _text(self, line: str, ru: str, sound: str = "", lang: str = "en") -> None:
         compact = self.core.store.get("widget_compact")
+        self.sound.setText(sound)
+        self.sound.setVisible(bool(sound) and not compact)
         self.line.setVisible(bool(line) and not compact)
         self.ru.setVisible(not compact)
         if compact:  # в полоске на месте названия — сама строка
             self.title.set_text(line or (self.core.song.title if self.core.song else "SongLingo"))
             self.artist.set_text(ru)
         else:
-            self.line.set_text(line, self.core.store.known())
+            self.line.set_text(line, self.core.store.known(), lang)
             self.ru.setText(ru)
         self._fit()
 
@@ -296,11 +399,31 @@ class DesktopWidget(Card):
         on_top = store.get("widget_mode") == "top"
         menu.addAction("Открепить" if on_top else "Закрепить поверх окон", self._pin)
         menu.addAction("Развернуть" if store.get("widget_compact") else "Свернуть в полоску", self._fold)
+        if self.core.loop or self.repeat.isEnabled():
+            menu.addAction("Не повторять строку" if self.core.loop else "Повторять строку по кругу",
+                           lambda: self.core.toggle_loop(self.core.song, self.core.line))
         menu.addSeparator()
         menu.addAction(f"Скрыть виджет\t{key_name(store.get('widget_key'))}", self.close_widget)
         menu.exec(event.globalPos())
 
     # --- действия ---
+    def _repeat(self) -> None:
+        if self.core.loop:
+            self.core.toggle_loop(None, -1)
+        else:
+            self.core.repeat_current()
+
+    def _volume(self) -> None:
+        self.popup.open(self.loud)
+
+    def wheelEvent(self, event) -> None:
+        value = self.core.get_volume()
+        if value is not None:
+            value = max(0, min(100, value + (5 if event.angleDelta().y() > 0 else -5)))
+            self.core.set_volume(value)
+            QToolTip.showText(QCursor.pos(), f"Громкость: {value}%", self)
+        event.accept()
+
     def _pin(self) -> None:
         store = self.core.store
         store.set("widget_mode", "desktop" if store.get("widget_mode") == "top" else "top")
@@ -331,9 +454,19 @@ class DesktopWidget(Card):
         self.core.add_phrase(self.core.song, self.core.line)
 
 
-# ---------- горячая клавиша ----------
+# ---------- горячие клавиши ----------
 
 MOD_NAMES = ((2, "Ctrl"), (1, "Alt"), (4, "Shift"))
+
+
+# Клавиши, у которых нет своей буквы. Знаки подписаны так, как они стоят на английской раскладке.
+KEY_NAMES = {
+    0xBA: ";", 0xBB: "=", 0xBC: ",", 0xBD: "-", 0xBE: ".", 0xBF: "/", 0xC0: "`", 0xDB: "[", 0xDC: "\\", 0xDD: "]", 0xDE: "'", 0xE2: "\\",
+    0x08: "Backspace", 0x09: "Tab", 0x0D: "Enter", 0x13: "Pause", 0x20: "Пробел", 0x21: "PgUp", 0x22: "PgDn", 0x23: "End", 0x24: "Home",
+    0x25: "←", 0x26: "↑", 0x27: "→", 0x28: "↓", 0x2C: "PrtSc", 0x2D: "Insert", 0x2E: "Delete", 0x6A: "Num *", 0x6B: "Num +",
+    0x6D: "Num -", 0x6E: "Num .", 0x6F: "Num /", 0x90: "NumLock", 0x91: "ScrollLock",
+    **{0x60 + n: f"Num {n}" for n in range(10)}}
+SERVICE_KEYS = {0, 0x10, 0x11, 0x12, 0x14, 0x1B, 0x5B, 0x5C, 0xE5, 0xE7, 0xFF, *range(0xA0, 0xA6)}  # сами по себе не сочетание
 
 
 def key_name(key: list[int] | None) -> str:
@@ -341,36 +474,44 @@ def key_name(key: list[int] | None) -> str:
     if not key:
         return "не задано"
     mods, code = key
-    name = chr(code) if 0x30 <= code <= 0x5A else f"F{code - 0x6F}" if 0x70 <= code <= 0x87 else f"клавиша {code}"
+    name = KEY_NAMES.get(code) or (chr(code) if 0x30 <= code <= 0x5A else f"F{code - 0x6F}" if 0x70 <= code <= 0x87 else f"клавиша {code}")
     return "+".join([title for bit, title in MOD_NAMES if mods & bit] + [name])
 
 
-class Hotkey(QAbstractNativeEventFilter):
-    """Одно сочетание, которое работает в любой программе."""
-    ID, NO_REPEAT, WM_HOTKEY = 1, 0x4000, 0x0312
+class Hotkeys(QAbstractNativeEventFilter):
+    """Сочетания, которые работают в любой программе. actions: {настройка с сочетанием: что сделать}"""
+    NO_REPEAT, WM_HOTKEY = 0x4000, 0x0312
 
-    def __init__(self, on_press):
+    def __init__(self, actions: dict):
         super().__init__()
-        self.on_press = on_press
-        self.active = False
+        self.actions = list(actions.items())
+        self.active: set[str] = set()
         QGuiApplication.instance().installNativeEventFilter(self)
 
-    def assign(self, key: list[int] | None) -> bool:
-        """False — сочетание занято другой программой."""
-        self.release()
-        if key:
-            self.active = bool(ctypes.windll.user32.RegisterHotKey(None, self.ID, key[0] | self.NO_REPEAT, key[1]))
-        return self.active or not key
+    def _id(self, name: str) -> int:
+        return 1 + [n for n, _ in self.actions].index(name)
 
-    def release(self) -> None:
-        if self.active:
-            ctypes.windll.user32.UnregisterHotKey(None, self.ID)
-            self.active = False
+    def assign(self, name: str, key: list[int] | None) -> bool:
+        """False — сочетание занято другой программой или другим действием."""
+        self.release(name)
+        if key and USER.RegisterHotKey(None, self._id(name), key[0] | self.NO_REPEAT, key[1]):
+            self.active.add(name)
+        return name in self.active or not key
+
+    def assign_all(self, store) -> list[str]:
+        """Включить всё из настроек. Возвращает занятые сочетания."""
+        return [key_name(store.get(name)) for name, _ in self.actions if not self.assign(name, store.get(name))]
+
+    def release(self, name: str = "") -> None:
+        for n in [name] if name else list(self.active):
+            if n in self.active:
+                USER.UnregisterHotKey(None, self._id(n))
+                self.active.discard(n)
 
     def nativeEventFilter(self, _kind, message):
         msg = wintypes.MSG.from_address(int(message))
-        if msg.message == self.WM_HOTKEY and msg.wParam == self.ID:
-            self.on_press()
+        if msg.message == self.WM_HOTKEY and 0 < msg.wParam <= len(self.actions):
+            self.actions[msg.wParam - 1][1]()
             return True, 0
         return False, 0
 
@@ -398,6 +539,7 @@ class Flyout(Card):
         top.addLayout(self.buttons)
 
         self.words = SongWords(core, card, rows=7)
+        self.volume = VolumeBar(core, 30)
         self.train = button("", lambda: self._go(open_page, "train"), primary=True)
         self.toggle = IconButton("widget", "Показать или скрыть виджет", self._toggle_widget, 38)
         bottom = QHBoxLayout()
@@ -411,6 +553,7 @@ class Flyout(Card):
         box.setContentsMargins(16, 16, 16, 14)
         box.setSpacing(12)
         box.addLayout(top)
+        box.addWidget(self.volume)
         box.addWidget(self.words)
         box.addLayout(bottom)
         for signal in (core.songChanged, core.wordsChanged, core.styleChanged, core.playbackChanged):
