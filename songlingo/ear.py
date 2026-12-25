@@ -17,7 +17,7 @@ import wave
 import requests
 
 from . import online
-from .models import SPEECH
+from .models import SPEECH, Idle
 
 SHAZAM = "https://amp.shazam.com/discovery/v5/en/US/iphone/-/tag/"
 
@@ -117,6 +117,17 @@ class _Whisper:
         params.print_progress = params.print_realtime = params.print_timestamps = params.print_special = False
         cls.context, cls.params = context, params
 
+    @classmethod
+    def close(cls) -> None:
+        with cls.lock:
+            if cls.context is not None:
+                import _pywhispercpp as whisper
+                whisper.whisper_free(cls.context)
+                cls.context = cls.params = None
+
+
+_idle = Idle(_Whisper.close)
+
 
 def transcribe(raw: bytes, rate: int, channels: int) -> list[tuple[float, float, str, float]]:
     """[(начало, конец, текст, уверенность от 0 до 1)] в секундах от начала куска."""
@@ -134,6 +145,7 @@ def transcribe(raw: bytes, rate: int, channels: int) -> list[tuple[float, float,
     with _Whisper.lock:
         if _Whisper.context is None:
             _Whisper.load()
+        _idle.touch()
         c = _Whisper.context
         if whisper.whisper_full(c, _Whisper.params, sound, sound.size):
             return []

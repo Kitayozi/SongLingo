@@ -2,18 +2,35 @@
 from __future__ import annotations
 
 import json
+import sys
 from functools import lru_cache
 
 from PySide6.QtCore import QByteArray, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QIcon, QImage, QPainter, QPainterPath, QPixmap
 from PySide6.QtSvg import QSvgRenderer
 
+from . import langs
 from .core import ROOT
 
 ASSETS = ROOT / "assets"
 THEMES: dict[str, dict[str, str]] = json.loads((ASSETS / "themes.json").read_text("utf-8"))
-# После основного шрифта — ровные шрифты для японского, корейского и китайского: без них мелкий текст рисуется точками
-FONTS = ("Segoe UI Variable Display", "Segoe UI", "Yu Gothic UI", "Malgun Gothic", "Microsoft YaHei UI")
+# Второй шрифт в списке стоит 50 МБ памяти: Qt сразу читает все шрифты Windows. Поэтому обычно он один.
+# Ровные шрифты для японского, корейского и китайского добавляются, когда такой текст встретился: без них он рисуется точками.
+FONTS = ("Segoe UI Variable Display" if sys.getwindowsversion().build >= 22000 else "Segoe UI",)
+ASIAN = ("Yu Gothic UI", "Malgun Gothic", "Microsoft YaHei UI")
+_families = list(FONTS)
+
+
+def families() -> list[str]:
+    return _families
+
+
+def meet(text: str) -> bool:
+    """Посмотреть на новый текст. True — в нём впервые азиатское письмо, шрифты сменились и окна пора перерисовать."""
+    if len(_families) > 1 or not langs.ASIAN.search(text):
+        return False
+    _families.extend(ASIAN)
+    return True
 
 
 class Palette:
@@ -76,7 +93,7 @@ def cover_color(data: bytes) -> QColor | None:
 
 def font(size: float, weight: int = 400) -> QFont:
     f = QFont()
-    f.setFamilies(FONTS)
+    f.setFamilies(_families)
     f.setPixelSize(round(size))
     f.setWeight(QFont.Weight(weight))
     return f
@@ -144,7 +161,7 @@ def sheet() -> str:
     t, m, a, r, s, b = (c.name() for c in (P.text, P.muted, P.accent, P.raised, P.surface, P.bg))
     hover = mix(P.raised, P.text, 0.08).name()
     return f"""
-    * {{ font-family: {", ".join(f'"{name}"' for name in FONTS)}; color: {t}; outline: none; }}
+    * {{ font-family: {", ".join(f'"{name}"' for name in _families)}; color: {t}; outline: none; }}
     QLabel {{ background: transparent; }}
     QLabel[muted="true"] {{ color: {m}; }}
     QLabel[accent="true"] {{ color: {a}; }}

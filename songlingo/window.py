@@ -1246,12 +1246,16 @@ class MainWindow(QWidget):
             self.stack.currentWidget().refresh()
 
     def _open_song(self, song: Song) -> None:
+        if style.meet(" ".join(song.lines)):
+            self.core.styleChanged.emit()
         self.lyrics.open_archive(song)
         self.open_page("now")
 
     def open_page(self, name: str) -> None:
         if name == "now" and self.stack.currentWidget() is self.lyrics and self.isVisible():
             self.lyrics.archive = None
+        if style.meet(self.core.store.names()):
+            self.core.styleChanged.emit()
         self.nav[name].setChecked(True)
         self.stack.setCurrentWidget(self.pages[name])
         if self.isMinimized():

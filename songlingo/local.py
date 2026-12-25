@@ -10,7 +10,7 @@ import re
 import threading
 
 from . import langs, text
-from .models import PACKS, TRANSLATOR, Model
+from .models import PACKS, TRANSLATOR, Idle, Model
 
 EDGES = " .,!?:;«»\"'()[]—-…"
 RUSSIAN = re.compile(r"[а-яё]", re.IGNORECASE)
@@ -23,7 +23,7 @@ Found = tuple[str, list[str], list[tuple[str, float]]]  # перевод, сло
 
 
 class _Engine:
-    """Одна модель. Занимает около 150 МБ памяти, поэтому открывается, только когда понадобилась."""
+    """Одна модель. Занимает больше 100 МБ памяти, поэтому открыта, только пока нужна."""
     lock = threading.Lock()
     opened: dict[str, "_Engine"] = {}
 
@@ -45,6 +45,14 @@ class _Engine:
         if name not in cls.opened:
             cls.opened[name] = cls(files)
         return cls.opened[name]
+
+    @classmethod
+    def close(cls) -> None:
+        with cls.lock:
+            cls.opened.clear()
+
+
+_idle = Idle(_Engine.close)
 
 
 def _groups(pieces: list[str]) -> list[list[int]]:
@@ -101,6 +109,7 @@ def _run(lines: list[str], files: Model = TRANSLATOR) -> list[Found]:
         for s in lines:
             found = [engine.ready[p] for p in parts[s]]
             out.append((" ".join(f[0] for f in found), sum((f[1] for f in found), []), sum((f[2] for f in found), [])))
+        _idle.touch()
         return out
 
 

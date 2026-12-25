@@ -19,6 +19,7 @@ PARTICLES = frozenset("は が に を と の で も へ や か ね よ な �
 HANGUL = re.compile(r"[\uac00-\ud7a3\u3131-\u318e]")
 KANA = re.compile(r"[\u3041-\u30ff]")
 HAN = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\u3005]")
+ASIAN = re.compile("|".join(r.pattern for r in (HANGUL, KANA, HAN)))
 CYRILLIC = re.compile(r"[\u0400-\u052f]")
 LATIN = re.compile(r"[A-Za-z\u00c0-\u024f\u1e00-\u1eff]")
 

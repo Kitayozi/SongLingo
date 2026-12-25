@@ -25,6 +25,7 @@ QT.setQuitOnLastWindowClosed(False)
 import main  # noqa: E402
 from songlingo import desktop, drills, langs, online  # noqa: E402
 from songlingo.core import DEMO_LYRICS, Song  # noqa: E402
+from songlingo.countdown import clock  # noqa: E402
 from songlingo.media import Playback, Track  # noqa: E402
 from songlingo.parts import ElideLabel  # noqa: E402
 from songlingo.style import THEMES  # noqa: E402
@@ -169,6 +170,85 @@ class ModesTest(unittest.TestCase):
                     self.check(widget, f"widget {kind} {scale} {compact}")
         self.core.store.set("widget", False)
         self.core.store.set("scale", 100)
+        self.core.widgetChanged.emit()
+
+    def play(self, at: float, playing: bool = False):
+        """Песня с проигрышами на нужной секунде."""
+        song = make_song("en")
+        lines = ["", "One", "Two long words that go on and on over the harbor and never come back to the shore again " * 2, "", "Three", "", "Four", ""]
+        song.fill({"artist": "Band", "title": "Gaps", "offset": 0.0, "duration": 200.0, "lyrics": {
+            "lines": lines, "times": [0.0, 20.0, 24.0, 28.0, 40.0, 44.0, 46.0, 50.0], "lang": "en", "ru": [s and "Перевод" for s in lines]}})
+        self.core.song = song
+        self.core.playback = Playback(at, playing, 1.0, True, time.monotonic())
+        self.core.songChanged.emit()
+        self.core.refresh_line()
+        self.settle()
+
+    def test_widget_never_changes_its_size(self):
+        """Кнопки стоят на месте, какой бы длинной ни была строка и что бы ни играло."""
+        widget = self.app.widget
+        self.core.store.set("widget", True)
+        buttons = [b for b in widget.findChildren(desktop.IconButton)]
+        for compact in (False, True):
+            self.core.store.set("widget_compact", compact)
+            self.core.widgetChanged.emit()
+            seen = set()
+
+            def look():
+                self.settle()
+                seen.add((widget.width(), widget.height(), *((b.x(), b.y()) for b in buttons if b.isVisible())))
+            for source in ("ru.yandex.desktop.music", "chrome"):
+                self.core.track = Track("Paper Lanterns", "Band", "", 200.0, b"", source)
+                for kind in KINDS:
+                    self.show(kind)
+                    look()
+                for at in (0.5, 18.0, 19.5, 21.0, 25.0, 30.0, 39.0, 41.0, 44.5, 47.0, 55.0):
+                    self.play(at)
+                    look()
+            self.assertEqual(len(seen), 1, (compact, seen))
+        self.core.track = Track("Paper Lanterns", "Band", "", 200.0, b"", "ru.yandex.desktop.music")
+        self.core.store.set("widget", False)
+        self.core.store.set("widget_compact", False)
+        self.core.widgetChanged.emit()
+
+    def test_countdown_before_the_words(self):
+        widget = self.app.widget
+        self.core.store.set("widget", True)
+        for compact in (False, True):
+            self.core.store.set("widget_compact", compact)
+            self.core.widgetChanged.emit()
+            count = widget.ring if compact else widget.verse.countdown
+            for at, shown, title in ((0.0, "20", "Сейчас начнётся текст"), (17.0, "3", "Сейчас начнётся текст"), (18.5, "2", "Сейчас начнётся текст"),
+                                     (19.5, "1", "Сейчас начнётся текст"), (21.0, "", ""), (30.0, "10", "Проигрыш, скоро продолжение"),
+                                     (44.5, "", ""), (55.0, "", "")):  # проигрыш в две секунды и конец песни не отсчитываем
+                self.play(at)
+                self.assertEqual(count.isVisible(), bool(shown), (compact, at))
+                if shown:
+                    self.assertEqual((clock(count.left), count.title, count.line), (shown, title, "One" if at < 20 else "Three"))
+                    self.check(widget, f"countdown {at} {compact}")
+                self.assertFalse(count._timer.isActive())  # на паузе не тратим силы на рисование
+            self.play(17.5, playing=True)
+            self.assertEqual((count._timer.isActive(), count._timer.interval()), (True, 33))
+            left = count.left
+            count.left = left - 0.5
+            count._step()
+            self.assertAlmostEqual(count.left, left - 0.5)  # плеер уточнил секунду: назад не прыгаем
+            self.play(5.0, playing=True)
+            self.assertEqual(count._timer.interval(), 200)
+            widget.hide()
+            self.assertFalse(count._timer.isActive())
+            widget.show()
+            self.play(21.0)  # песня сменилась, а секунда ещё от прежней: отсчёт включится, когда придёт новая
+            self.core.line = -1
+            self.core.songChanged.emit()
+            self.core.playback = Playback(6.0, False, 1.0, True, time.monotonic())
+            self.assertFalse(count.isVisible())
+            self.core.tick.emit(6.0)
+            self.assertEqual((count.isVisible(), clock(count.left)), (True, "14"))
+        self.assertEqual([clock(s) for s in (0.0, 0.2, 59.2, 65.0)], ["1", "1", "1:00", "1:05"])
+        self.core._clock.stop()
+        self.core.store.set("widget", False)
+        self.core.store.set("widget_compact", False)
         self.core.widgetChanged.emit()
 
     def test_flyout(self):

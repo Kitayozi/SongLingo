@@ -4,6 +4,7 @@ python main.py           обычный запуск
 python main.py --quiet   сразу в трей, без окна
 python main.py --demo    вымышленная песня, чтобы посмотреть без музыки
 python main.py --quit    закрыть уже открытую программу (так делает установщик)
+python main.py --check файл.txt   проверить, все ли части программы работают на этом компьютере
 """
 from __future__ import annotations
 
@@ -37,6 +38,7 @@ class App:
         self._sheet = ""
         self.apply_theme()
         self.core.styleChanged.connect(self.apply_theme)  # первым: окна перекрашиваются уже по новым цветам
+        self.core.songChanged.connect(self._fonts)
         self.card = WordCard(self.core)
         core = self.core
         self.hotkeys = Hotkeys({"widget_key": core.toggle_widget, "play_key": lambda: core.command("toggle"),
@@ -60,6 +62,11 @@ class App:
         if sheet != self._sheet:  # перерасчёт стилей дорогой, зря не трогаем
             self._sheet = sheet
             self.qt.setStyleSheet(sheet)
+
+    def _fonts(self) -> None:
+        song = self.core.song
+        if song and style.meet(" ".join([song.name, *song.lines])):
+            self.core.styleChanged.emit()
 
     def start(self) -> None:
         self.tray.show()
@@ -90,6 +97,9 @@ def already_running() -> bool:
 
 
 def main() -> int:
+    if "--check" in sys.argv:
+        from songlingo import check
+        return check.run(sys.argv[-1])
     ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("SongLingo.App")
     qt = QApplication(sys.argv)
     qt.setApplicationName("SongLingo")

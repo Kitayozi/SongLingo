@@ -14,10 +14,9 @@ if ($LASTEXITCODE) { throw 'pip failed' }
 $jobs = foreach ($mode in 'onedir', 'onefile') {
     Start-Job -ArgumentList $python, $root, $work, $mode -ScriptBlock {
         param($python, $root, $work, $mode)
-        $out = & $python -m PyInstaller --noconfirm --windowed "--$mode" --name SongLingo --log-level WARN `
-            --icon "$root\assets\logo.ico" --version-file "$root\tools\version.txt" --add-data "$root\assets;assets" `
-            --collect-submodules winrt --collect-binaries winrt --collect-binaries ctranslate2 --exclude-module tkinter `
-            --distpath "$work\$mode\dist" --workpath "$work\$mode\work" --specpath "$work\$mode" "$root\main.py" 2>&1 |
+        $env:SONGLINGO_ONEFILE = if ($mode -eq 'onefile') { '1' } else { '0' }
+        $out = & $python -m PyInstaller --noconfirm --log-level WARN --distpath "$work\$mode\dist" `
+            --workpath "$work\$mode\work" "$root\tools\SongLingo.spec" 2>&1 |
             ForEach-Object { "$_" }
         if ($LASTEXITCODE) { throw "$mode failed: $($out | Select-Object -Last 5)" }
     }

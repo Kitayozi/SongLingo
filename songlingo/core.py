@@ -41,6 +41,9 @@ DEMO_LYRICS = [
 ]
 
 
+EARLY = 0.15  # строку показываем чуть раньше, чем её запоют
+
+
 class _Main(QObject):
     """Исполняет функции в главном потоке, откуда бы их ни прислали."""
     call = Signal(object)
@@ -299,10 +302,29 @@ class Core(QObject):
     def _show_line(self, position: float) -> None:
         song = self.song
         if song and song.times:
-            line = text.line_at(song.times, position - song.start + song.offset + 0.15)
+            line = text.line_at(song.times, position - song.start + song.offset + EARLY)
             if line != self.line:
                 self.line = line
                 self.lineChanged.emit(line)
+
+    def until_line(self) -> tuple[float, float, int] | None:
+        """Пока слов нет: сколько секунд до следующей строки, сколько длится вся пауза и номер этой строки.
+
+        None — строка уже звучит, слов больше не будет или время строк неизвестно.
+        """
+        song = self.song
+        if not song or song.state != "ready" or not song.times:
+            return None
+        at = self.playback.now() - song.start + song.offset + EARLY
+        line = text.line_at(song.times, at)
+        if line >= 0 and song.lines[line]:
+            return None
+        upcoming = next((i for i in range(max(line, 0), len(song.lines)) if song.lines[i]), None)
+        if upcoming is None:
+            return None
+        sung = next((i for i in range(upcoming - 1, -1, -1) if song.lines[i]), -1)  # последняя спетая строка
+        begin = song.times[sung + 1] if sung >= 0 else 0.0
+        return max(0.0, song.times[upcoming] - at), song.times[upcoming] - begin, upcoming
 
     # --- повтор строки ---
     def _bounds(self, song: Song, index: int) -> tuple[float, float]:
@@ -667,7 +689,7 @@ class Core(QObject):
             self.retry_later(song)
 
         def title_failed(_error) -> None:
-            if online.offline(langs.line_language(song.title, spoken)):
+            if not song.title_draft and online.offline(langs.line_language(song.title, spoken)):
                 self.background(lambda: online.backup_lines([song.title], spoken)[0], ours(title_draft))
             self.retry_later(song)
 

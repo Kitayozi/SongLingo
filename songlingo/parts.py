@@ -134,13 +134,19 @@ class FlowWords(QWidget):
     def set_text(self, line: str, known: set[str], lang: str = "en") -> None:
         found = langs.tokens(line, lang)
         self._words, self._spaces = [(shown, word) for shown, word, _ in found], [space for *_, space in found]
+        self._font.setFamilies(style.families())
         self.known = known
         self._hover = -1
         self._width = -1
         self.updateGeometry()
         self.update()
 
+    def has_words(self) -> bool:
+        return bool(self._words)
+
     def set_size(self, size: float) -> None:
+        if self._font.pixelSize() == round(size):
+            return
         self._font.setPixelSize(round(size))
         self._width = -1
         self.updateGeometry()

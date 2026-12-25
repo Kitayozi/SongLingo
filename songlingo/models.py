@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import hashlib
+import threading
+import time
 from pathlib import Path
 
 import requests
@@ -9,6 +11,34 @@ import requests
 from .store import HOME
 
 FACE = "https://huggingface.co/"
+
+
+class Idle:
+    """Закрывает то, что занимает много памяти, когда им давно не пользовались."""
+
+    def __init__(self, close, seconds: float = 60.0):
+        self.close, self.seconds = close, seconds
+        self._stamp = 0.0
+        self._timer: threading.Timer | None = None
+
+    def touch(self) -> None:
+        """Только что пригодилось: отсчёт заново."""
+        self._stamp = time.monotonic()
+        if self._timer is None:
+            self._wait(self.seconds)
+
+    def _wait(self, seconds: float) -> None:
+        self._timer = threading.Timer(seconds, self._check)
+        self._timer.daemon = True
+        self._timer.start()
+
+    def _check(self) -> None:
+        left = self._stamp + self.seconds - time.monotonic()
+        if left > 0.01:
+            self._wait(left)
+        else:
+            self._timer = None
+            self.close()
 
 
 class Model:

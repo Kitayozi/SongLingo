@@ -6,13 +6,14 @@ import time
 from ctypes import wintypes
 
 from PySide6.QtCore import QAbstractNativeEventFilter, QPoint, Qt, QTimer
-from PySide6.QtGui import QCursor, QGuiApplication, QIcon, QPainter
+from PySide6.QtGui import QCursor, QFontMetrics, QGuiApplication, QIcon, QPainter
 from PySide6.QtWidgets import (
     QApplication, QHBoxLayout, QLabel, QMenu, QSlider, QSystemTrayIcon, QToolTip, QVBoxLayout, QWidget,
 )
 
 from . import style
 from .core import Core, Song
+from .countdown import Countdown
 from .parts import Card, ElideLabel, FlowWords, IconButton, SongWords, WordCard, button, label
 from .style import P
 
@@ -81,9 +82,11 @@ class PlayerButtons(QHBoxLayout):
     def refresh(self) -> None:
         self.toggle.set_icon("pause" if self.core.playback.playing else "play")
         on = bool(self.core.shuffle)
-        self.shuffle.setVisible(self.core.can_shuffle())
+        can = self.core.can_shuffle()
+        self.shuffle.setEnabled(can)  # не прячем: иначе соседние кнопки сдвигались бы от плеера к плееру
         self.shuffle.set_icon("shuffle", "accent" if on else "muted")
-        self.shuffle.setToolTip("Играть по порядку" if on else "Перемешать песни")
+        self.shuffle.setToolTip("Этот плеер не даёт перемешивать песни отсюда" if not can else
+                                "Играть по порядку" if on else "Перемешать песни")
 
 
 class VolumeBar(QWidget):
@@ -168,8 +171,83 @@ class VolumePopup(Card):
         self.show()
 
 
+class Verse(QWidget):
+    """Место для строки и перевода. Его высота не меняется: длинной строке уменьшаем шрифт, а не раздвигаем виджет."""
+    HEIGHT, LINE, SOUND, RU, GAP = 96, 22, 13, 15, 3
+    STEPS = (1.0, 0.92, 0.85, 0.78, 0.71, 0.64, 0.57, 0.5)
+
+    def __init__(self, core: Core):
+        super().__init__()
+        self.scale = 1.0
+        self.line = FlowWords(self.LINE, 700)
+        self.sound = label("", self.SOUND, muted=True, wrap=True)
+        self.ru = label("", self.RU, muted=True, wrap=True)
+        self.player = button("", core.open_player, chip=True)
+        self.countdown = Countdown(core)
+        for w in (self.line, self.sound, self.ru, self.player, self.countdown):
+            w.setParent(self)
+        self.player.hide()
+        self.countdown.hide()
+        self._sizes: dict[QWidget, int] = {}
+
+    def set_scale(self, scale: float) -> None:
+        self.scale = self.countdown.scale = scale
+        self.setFixedHeight(round(self.HEIGHT * scale))
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self.countdown.setGeometry(self.rect())
+        self.arrange()
+
+    def show_text(self, line: str, ru: str, sound: str, known: set[str], lang: str) -> None:
+        self.countdown.hide()
+        self.line.set_text(line, known, lang)
+        self.sound.setText(sound)
+        self.ru.setText(ru)
+        self.arrange()
+
+    def show_countdown(self, *what) -> None:
+        for w in (self.line, self.sound, self.ru, self.player):
+            w.hide()
+        self.countdown.begin(*what)
+        self.countdown.show()
+
+    def arrange(self) -> None:
+        """Подобрать размер букв, чтобы всё поместилось, и поставить посередине по высоте."""
+        if not self.countdown.isHidden():
+            return
+        rows = [(self.sound, self.SOUND), (self.ru, self.RU)]
+        width, spare = self.width(), 0 if self.player.isHidden() else self.player.sizeHint().height() + 8
+        for step in self.STEPS:
+            k = self.scale * step
+            self.line.set_size(self.LINE * k)
+            heights = {self.line: self.line.heightForWidth(width) if self.line.has_words() else 0}
+            small = {w: max(size * k, 11 * self.scale) for w, size in rows}  # перевод мельче уже не прочитать
+            for w, size in small.items():
+                fm = QFontMetrics(style.font(size))
+                heights[w] = fm.boundingRect(0, 0, width, 9999, Qt.TextWordWrap, w.text()).height() if w.text() else 0
+            shown = [w for w in heights if heights[w]]
+            total = sum(heights.values()) + self.GAP * max(0, len(shown) - 1) + spare
+            if total <= self.height():
+                break
+        for w, size in small.items():
+            if self._sizes.get(w) != (pixels := round(size)):
+                self._sizes[w] = pixels
+                w.setStyleSheet(f"font-size: {pixels}px;")
+        y = max(0, (self.height() - total) // 2)
+        for w, height in heights.items():
+            w.setVisible(bool(height))
+            if height:
+                w.setGeometry(0, y, width, height)
+                y += height + self.GAP
+        if spare:
+            self.player.adjustSize()
+            self.player.move(0, y + 8 - self.GAP)
+
+
 class DesktopWidget(Card):
     """Виджет: обложка, управление, звучащая строка и её перевод. Сам не появляется — только по просьбе."""
+    SHORT = 5.0  # проигрыш короче не отсчитываем: цифры только мелькнули бы
 
     def __init__(self, core: Core, card: WordCard, open_window):
         super().__init__(Qt.Tool, radius=18)
@@ -201,13 +279,16 @@ class DesktopWidget(Card):
             tools.addWidget(b, 0, Qt.AlignTop)
         top.addLayout(tools)
 
-        self.line = FlowWords(22, 700)
-        self.line.wordClicked.connect(self._word)
-        self.ru = label("", 15, muted=True, wrap=True)
-        self.player = button("", core.open_player, chip=True)
+        self.ring = Countdown(core, compact=True)  # в полоске отсчёт встаёт на место обложки
+        self.ring.setFixedSize(36, 36)
+        self.ring.hide()
+        top.insertWidget(1, self.ring)
+        self.verse = Verse(core)
+        self.verse.line.wordClicked.connect(self._word)
+        for w in (self.title, self.artist):
+            w.setFixedHeight(QFontMetrics(w.font()).height())  # пустая надпись занимает столько же, сколько полная
 
         self.buttons = PlayerButtons(core, 30)
-        self.sound = label("", 13, muted=True, wrap=True)
         self.repeat = IconButton("repeat", "Повторить строку", self._repeat, 30)
         self.loud = IconButton("speaker", "Громкость (или колесо мыши над виджетом)", self._volume, 30)
         self.popup = VolumePopup(core)
@@ -226,15 +307,12 @@ class DesktopWidget(Card):
         box.setContentsMargins(16, 12, 10, 12)
         box.setSpacing(6)
         box.addLayout(top)
-        box.addWidget(self.line)
-        box.addWidget(self.sound)
-        box.addWidget(self.ru)
-        box.addWidget(self.player, 0, Qt.AlignLeft)
-        box.addStretch()
+        box.addWidget(self.verse)
         box.addWidget(self.bottom)
 
         core.songChanged.connect(self.refresh)
         core.lineChanged.connect(self._on_line)
+        core.tick.connect(self._on_tick)
         core.playbackChanged.connect(self._playback)
         core.wordsChanged.connect(self.refresh)
         core.styleChanged.connect(self.apply_style)
@@ -249,10 +327,8 @@ class DesktopWidget(Card):
         compact = store.get("widget_compact")
         self.opacity = store.get("opacity") / 100
         self.setFixedWidth(round(440 * k))
-        self.setMinimumHeight(60 if compact else round(150 * k))
-        self.line.set_size(22 * k)
-        self.ru.setStyleSheet(f"font-size: {round(15 * k)}px;")
-        self.sound.setStyleSheet(f"font-size: {round(13 * k)}px;")
+        self.verse.set_scale(k)
+        self.verse.setVisible(not compact)
         on_top = store.get("widget_mode") == "top"
         self.pin.set_icon("pin-on" if on_top else "pin", "accent" if on_top else "muted")
         self.pin.setToolTip("Поверх всех окон. Нажми, чтобы открепить" if on_top else "Закрепить поверх всех окон")
@@ -261,6 +337,7 @@ class DesktopWidget(Card):
         self.bottom.setVisible(not compact)
         restyle(self)
         self.refresh()
+        self._fit()
 
     def _playback(self) -> None:
         self.buttons.refresh()
@@ -270,6 +347,7 @@ class DesktopWidget(Card):
     def _show_track(self) -> None:
         track, song = self.core.track, self.core.song
         size = 36 if self.core.store.get("widget_compact") else 44
+        self.cover.setFixedSize(size, size)
         self.cover.setPixmap(style.rounded_cover(track.cover if track else b"", size, 9))
         self.title.set_text(song.title if song else "SongLingo")
         self.artist.set_text(song.artist if song else "Музыка не играет")
@@ -278,8 +356,8 @@ class DesktopWidget(Card):
         core, song = self.core, self.core.song
         self._show_track()
         self._playback()
-        self.player.setText(f"Открыть {core.player_name}")
-        self.player.setVisible(core.track is None and not core.store.get("widget_compact"))
+        self.verse.player.setText(f"Открыть {core.player_name}")
+        self.verse.player.setVisible(core.track is None)
         self.save.setEnabled(False)
         if song is None:
             word = core.store.random_word()
@@ -299,11 +377,13 @@ class DesktopWidget(Card):
         song = self.core.song
         if not song or song.state != "ready" or not song.times:
             return
-        if index < 0:
+        silence = self.core.until_line()
+        if silence and (silence[1] >= self.SHORT or index < 0):
+            self._countdown(song, *silence)
+        elif index < 0:
             self._text("", "Сейчас начнётся текст…")
         elif not song.lines[index]:
-            upcoming = next((i for i in range(index, len(song.lines)) if song.lines[i]), -1)
-            self._text("♪", song.ru[upcoming] if upcoming >= 0 else "")
+            self._text("♪", song.ru[silence[2]] if silence else "")
         else:
             self._text(song.lines[index], song.ru[index] or ("Перевод появится чуть позже…" if song.waiting and song.foreign else ""),
                        song.sound[index] if self.core.store.get("show_sound") else "", song.lang)
@@ -313,30 +393,48 @@ class DesktopWidget(Card):
         saved = on_line and self.core.store.has_phrase(song.lines[index])
         self.save.set_icon("check" if saved else "bookmark", "accent" if saved else "text")
 
+    def _on_tick(self, _position: float) -> None:
+        """У новой песни секунда приходит позже названия, а «строки ещё нет» остаётся тем же: проверить, не пора ли считать."""
+        counting = not self.ring.isHidden() if self.core.store.get("widget_compact") else not self.verse.countdown.isHidden()
+        if not counting and self.isVisible():
+            silence = self.core.until_line()
+            if silence and silence[1] >= self.SHORT:
+                self._on_line(self.core.line)
+
+    def _countdown(self, song: Song, left: float, total: float, upcoming: int) -> None:
+        """Слов пока нет: показать, через сколько они начнутся и какая строка будет первой."""
+        title = "Проигрыш, скоро продолжение" if any(song.lines[:upcoming]) else "Сейчас начнётся текст"
+        what = (left, total, title, song.lines[upcoming], song.ru[upcoming])
+        if self.core.store.get("widget_compact"):
+            self.title.set_text(title)
+            self.artist.set_text(song.lines[upcoming])
+            self.ring.begin(*what)
+            self._swap(True)
+        else:
+            self.verse.show_countdown(*what)
+
+    def _swap(self, ring: bool) -> None:
+        self.cover.setVisible(not ring)
+        self.ring.setVisible(ring)
+
     def _text(self, line: str, ru: str, sound: str = "", lang: str = "en") -> None:
-        compact = self.core.store.get("widget_compact")
-        self.sound.setText(sound)
-        self.sound.setVisible(bool(sound) and not compact)
-        self.line.setVisible(bool(line) and not compact)
-        self.ru.setVisible(not compact)
-        if compact:  # в полоске на месте названия — сама строка
+        self._swap(False)
+        if self.core.store.get("widget_compact"):  # в полоске на месте названия — сама строка
             self.title.set_text(line or (self.core.song.title if self.core.song else "SongLingo"))
             self.artist.set_text(ru)
         else:
-            self.line.set_text(line, self.core.store.known(), lang)
-            self.ru.setText(ru)
-        self._fit()
+            self.verse.show_text(line, ru, sound, self.core.store.known(), lang)
 
     def _fit(self) -> None:
-        """Высота по содержимому; нижний край стоит на месте, если виджет внизу экрана."""
+        """Высота зависит только от вида и размера, но не от строки. Внизу экрана на месте стоит нижний край."""
         bottom = self.geometry().bottom()
         screen = self.screen().availableGeometry()
         self.layout().activate()
-        height = max(self.minimumHeight(), self.layout().totalHeightForWidth(self.width()))
+        height = self.layout().sizeHint().height()
         if height == self.height():
             return
         low = self.geometry().center().y() > screen.center().y()
-        self.resize(self.width(), height)
+        self.setFixedHeight(height)
         if self.isVisible() and low:
             self.move(self.x(), bottom - height + 1)
 

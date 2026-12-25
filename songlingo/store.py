@@ -158,6 +158,11 @@ class Store:
         assert table in ("words", "phrases", "songs")
         self._run(f"UPDATE {table} SET fav=? WHERE {'key' if table == 'songs' else 'id'}=?", int(fav), row_id)
 
+    def names(self) -> str:
+        """Всё, что показывают списки песен, слов и фраз, одной строкой."""
+        rows = self._all("SELECT artist || title FROM songs UNION ALL SELECT word || form FROM words UNION ALL SELECT line FROM phrases")
+        return " ".join(row[0] or "" for row in rows)
+
     # --- слова ---
     @staticmethod
     def _word(row) -> dict:

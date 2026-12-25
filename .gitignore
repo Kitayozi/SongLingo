@@ -5,6 +5,7 @@ venv/
 build/
 dist/
 *.spec
+!tools/SongLingo.spec
 *.db
 *.db-*
 .idea/
