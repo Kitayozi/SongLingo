@@ -45,6 +45,7 @@ class App:
                                 "repeat_key": core.repeat_current, "save_key": core.save_current})
         self.window = MainWindow(self.core, self.card, self.hotkeys)
         self.widget = DesktopWidget(self.core, self.card, lambda: self.window.open_page("now"))
+        self.window.pages["settings"].placeChosen.connect(self.widget.set_place)
         self.flyout = Flyout(self.core, self.card, self.window.open_page)
         self.tray = Tray(self.core, self.flyout, self.window.open_page, self.quit)
 

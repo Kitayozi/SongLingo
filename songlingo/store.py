@@ -33,6 +33,8 @@ ADDED = (("words", "fav", "INTEGER DEFAULT 0"), ("phrases", "fav", "INTEGER DEFA
 DEFAULTS = {
     "theme": "Ночь", "cover_accent": True, "opacity": 92, "scale": 100,
     "widget": False, "widget_mode": "top", "widget_pos": None, "widget_compact": False,
+    "widget_place": "magnet", "widget_spot": None, "widget_screen": "",  # или "free": тогда место в widget_pos
+    "widget_fade": "dim", "fade_after": 3, "fade_to": 50, "fade_full": False,  # "off", "dim", "hide"; секунды; проценты
     "widget_key": [3, 0x4C], "widget_hint": False, "tray_hint": False,  # Ctrl+Alt+L
     "play_key": None, "repeat_key": None, "save_key": None,  # остальные клавиши человек назначает сам
     "view": "text", "words_view": "useful", "show_sound": True,

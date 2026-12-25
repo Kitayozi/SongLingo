@@ -5,13 +5,13 @@ import ctypes
 import time
 from ctypes import wintypes
 
-from PySide6.QtCore import QAbstractNativeEventFilter, QPoint, Qt, QTimer
+from PySide6.QtCore import QAbstractNativeEventFilter, QEasingCurve, QPoint, QPropertyAnimation, Qt, QTimer
 from PySide6.QtGui import QCursor, QFontMetrics, QGuiApplication, QIcon, QPainter
 from PySide6.QtWidgets import (
     QApplication, QHBoxLayout, QLabel, QMenu, QSlider, QSystemTrayIcon, QToolTip, QVBoxLayout, QWidget,
 )
 
-from . import style
+from . import place, style
 from .core import Core, Song
 from .countdown import Countdown
 from .parts import Card, ElideLabel, FlowWords, IconButton, SongWords, WordCard, button, label
@@ -23,6 +23,8 @@ USER.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
 USER.WindowFromPoint.argtypes, USER.WindowFromPoint.restype = [wintypes.POINT], wintypes.HWND
 USER.GetAncestor.argtypes, USER.GetAncestor.restype = [wintypes.HWND, wintypes.UINT], wintypes.HWND
 TOPMOST, NOT_TOPMOST, NO_SIZE, NO_MOVE, NO_ACTIVATE, GA_ROOT = -1, -2, 1, 2, 0x10, 2
+
+FADES = (("off", "Всегда виден"), ("dim", "Полупрозрачный"), ("hide", "Невидимый"))
 
 STATE_TEXT = {
     "loading": "Ищу текст песни…",
@@ -254,8 +256,20 @@ class DesktopWidget(Card):
         self.core, self.card, self.open_window = core, card, open_window
         self.setWindowTitle("SongLingo — виджет")
         self.setAttribute(Qt.WA_ShowWithoutActivating)
-        self._moved = QTimer(self, interval=600, singleShot=True)
-        self._moved.timeout.connect(lambda: core.store.set("widget_pos", [self.x(), self.y()]))
+        self.setFocusPolicy(Qt.ClickFocus)  # иначе при первом нажатии рамка фокуса вставала на случайную кнопку
+        self._grab: QPoint | None = None    # за какую точку держат виджет
+        self._dragging = False
+        self._slide = QPropertyAnimation(self, b"pos", self, duration=170, easingCurve=QEasingCurve.OutCubic)
+        self.fade = place.Fade(self, core.store)
+        self.fade.held = lambda: self._grab is not None
+        self._screens = QTimer(self, interval=400, singleShot=True)  # экран отключили, сменили размер или панель задач
+        self._screens.timeout.connect(self._put)
+        app = QGuiApplication.instance()
+        for signal in (app.screenAdded, app.screenRemoved, app.primaryScreenChanged):
+            signal.connect(self._watch_screens)
+        self._watched: list = []
+        self._watch_screens()
+        self._size = None
 
         self.cover = QLabel()
         self.title = ElideLabel(14, 600)
@@ -268,13 +282,14 @@ class DesktopWidget(Card):
         names.addStretch()
         self.pin = IconButton("pin", "", self._pin, 26, "muted")
         self.fold = IconButton("minus", "", self._fold, 26, "muted")
+        self.play = IconButton("play", "Играть или пауза", lambda: core.command("toggle"), 26)  # в полоске: больших кнопок там нет
         top = QHBoxLayout()
         top.setSpacing(10)
         top.addWidget(self.cover)
         top.addLayout(names, 1)
         tools = QHBoxLayout()
         tools.setSpacing(0)
-        for b in (IconButton("expand", "Открыть в большом окне", self._expand, 26, "muted"), self.pin, self.fold,
+        for b in (self.play, IconButton("expand", "Открыть в большом окне", self._expand, 26, "muted"), self.pin, self.fold,
                   IconButton("close", "Скрыть виджет", self.close_widget, 26, "muted")):
             tools.addWidget(b, 0, Qt.AlignTop)
         top.addLayout(tools)
@@ -335,12 +350,15 @@ class DesktopWidget(Card):
         self.fold.set_icon("unfold" if compact else "minus")
         self.fold.setToolTip("Развернуть" if compact else "Свернуть в полоску")
         self.bottom.setVisible(not compact)
+        self.play.setVisible(compact)
         restyle(self)
         self.refresh()
         self._fit()
+        self.fade.refresh()
 
     def _playback(self) -> None:
         self.buttons.refresh()
+        self.play.set_icon("pause" if self.core.playback.playing else "play")
         self.repeat.set_icon("loop" if self.core.loop else "repeat", "accent" if self.core.loop else "text")
         self.repeat.setToolTip("Строка повторяется по кругу. Нажми, чтобы отпустить" if self.core.loop else "Повторить строку")
 
@@ -427,16 +445,17 @@ class DesktopWidget(Card):
 
     def _fit(self) -> None:
         """Высота зависит только от вида и размера, но не от строки. Внизу экрана на месте стоит нижний край."""
-        bottom = self.geometry().bottom()
-        screen = self.screen().availableGeometry()
+        old = self.geometry()
         self.layout().activate()
-        height = self.layout().sizeHint().height()
-        if height == self.height():
+        self.setFixedHeight(self.layout().sizeHint().height())
+        same, self._size = self._size == self.size(), self.size()
+        if not self.isVisible() or self._grab is not None:
             return
-        low = self.geometry().center().y() > screen.center().y()
-        self.setFixedHeight(height)
-        if self.isVisible() and low:
-            self.move(self.x(), bottom - height + 1)
+        if self.core.store.get("widget_place") == "free" and self.height() != old.height():
+            if old.center().y() > self.screen().availableGeometry().center().y():
+                self.move(self.x(), old.bottom() - self.height() + 1)
+                self._remember()
+        self._put(slide=same)  # вырос или сложился: край экрана держим сразу, без проезда
 
     # --- положение ---
     def apply_mode(self) -> None:
@@ -446,9 +465,11 @@ class DesktopWidget(Card):
             return
         self.apply_style()
         if not self.isVisible():
-            self._restore_position()
+            self._put(slide=False)
             self.show()
         self._surface()
+        self.fade.refresh()
+        self.fade.wake()
 
     def _surface(self) -> None:
         """Поднять над окнами. Незакреплённый потом ведёт себя как обычное окно: другие могут его закрыть."""
@@ -457,7 +478,7 @@ class DesktopWidget(Card):
 
     def seen(self) -> bool:
         """Видит ли человек виджет, или его закрыли другие окна."""
-        if not self.isVisible():
+        if not self.isVisible() or self.fade.level == 0:
             return False
         if self.core.store.get("widget_mode") == "top":
             return True
@@ -470,26 +491,90 @@ class DesktopWidget(Card):
         hits = [h for h in hits if h not in popups]  # наше же меню над виджетом не считается
         return not hits or hits.count(mine) * 2 >= len(hits)
 
-    def _restore_position(self) -> None:
-        saved = self.core.store.get("widget_pos")
-        self._fit()
-        point = QPoint(*saved) if saved else None
-        if point is None or not QGuiApplication.screenAt(point + QPoint(40, 40)):
-            area = QGuiApplication.primaryScreen().availableGeometry()
-            point = QPoint(area.right() - self.width() - 24, area.bottom() - self.height() - 24)
-        self.move(point)
+    def _watch_screens(self, *_args) -> None:
+        for screen in QGuiApplication.screens():
+            if screen not in self._watched:
+                screen.availableGeometryChanged.connect(lambda _area: self._screens.start())
+        self._watched = QGuiApplication.screens()
+        self._screens.start()
+
+    def _put(self, slide: bool = True) -> None:
+        """Поставить на своё место: у края, если работает магнит, или туда, где виджет оставили, но целиком на экране."""
+        if self._grab is not None:
+            return
+        store, size = self.core.store, (self.width(), self.height())
+        saved = QPoint(*store.get("widget_pos")) if store.get("widget_pos") else None
+        if store.get("widget_place") == "free" and saved is not None:
+            screen = QGuiApplication.screenAt(saved + QPoint(size[0] // 2, size[1] // 2)) or place.screen_named(store.get("widget_screen"))
+            point = place.inside(saved, screen.availableGeometry(), *size)
+        else:
+            spot, screen = store.get("widget_spot"), place.screen_named(store.get("widget_screen"))
+            if spot not in place.SPOTS:  # магнит включился впервые: берём угол, рядом с которым виджет стоял
+                screen = (QGuiApplication.screenAt(saved + QPoint(40, 40)) if saved is not None else None) or screen
+                spot = place.nearest(saved, screen.availableGeometry(), *size) if saved is not None else "br"
+                store.set("widget_spot", spot)
+                store.set("widget_screen", screen.name())
+            point = place.spot_point(spot, screen.availableGeometry(), *size)
+        self._slide.stop()
+        if slide and self.isVisible() and point != self.pos():
+            self._slide.setStartValue(self.pos())
+            self._slide.setEndValue(point)
+            self._slide.start()
+        else:
+            self.move(point)
+
+    def _remember(self) -> None:
+        store, screen = self.core.store, QGuiApplication.screenAt(self.geometry().center()) or self.screen()
+        store.set("widget_screen", screen.name())
+        store.set("widget_pos", [self.x(), self.y()])
+        if store.get("widget_place") != "free":
+            store.set("widget_spot", place.nearest(self.pos(), screen.availableGeometry(), self.width(), self.height()))
+
+    def set_place(self, spot: str) -> None:
+        """Место из настроек или меню: один из краёв или "free"."""
+        store = self.core.store
+        if spot == "free":
+            if self.isVisible():
+                self._remember()
+            store.set("widget_place", "free")
+        else:
+            store.set("widget_place", "magnet")
+            store.set("widget_spot", spot)
+        self.core.widgetChanged.emit()
 
     def mousePressEvent(self, event) -> None:
         if event.button() == Qt.LeftButton:
-            self.windowHandle().startSystemMove()
+            self._slide.stop()
+            self._pressed = event.globalPosition().toPoint()
+            self._grab, self._dragging = self._pressed - self.pos(), False
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._grab is None:
+            return
+        cursor = event.globalPosition().toPoint()
+        if not self._dragging and (cursor - self._pressed).manhattanLength() < QApplication.startDragDistance():
+            return
+        self._dragging = True
+        point, size = cursor - self._grab, (self.width(), self.height())
+        screen = QGuiApplication.screenAt(cursor) or self.screen()
+        if self.core.store.get("widget_place") == "free":
+            point = place.align(point, screen.availableGeometry(), *size)
+        self.move(place.inside(point, screen.availableGeometry(), *size))  # ни за край, ни на панель задач: она закрыла бы виджет
+
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton and self._grab is not None:
+            self._grab = None
+            if self._dragging:
+                self._remember()
+            self._put()
 
     def mouseDoubleClickEvent(self, _event) -> None:
         self._fold()
 
-    def moveEvent(self, event) -> None:
-        super().moveEvent(event)
-        if self.isVisible():
-            self._moved.start()  # на диск — один раз, когда виджет отпустили
+    def hideEvent(self, event) -> None:
+        super().hideEvent(event)
+        self._grab = None
+        self.fade.refresh()
 
     def contextMenuEvent(self, event) -> None:
         store = self.core.store
@@ -501,10 +586,26 @@ class DesktopWidget(Card):
             menu.addAction("Не повторять строку" if self.core.loop else "Повторять строку по кругу",
                            lambda: self.core.toggle_loop(self.core.song, self.core.line))
         menu.addSeparator()
+        free = store.get("widget_place") == "free"
+        self._choices(menu.addMenu("Место на экране"), [*((spot, name) for spot, (*_, name) in place.SPOTS.items()), ("free", "Свободно")],
+                      "free" if free else store.get("widget_spot"), self.set_place)
+        self._choices(menu.addMenu("Когда мышь не здесь"), FADES, store.get("widget_fade"), self._set_fade)
+        menu.addSeparator()
         menu.addAction(f"Скрыть виджет\t{key_name(store.get('widget_key'))}", self.close_widget)
         menu.exec(event.globalPos())
 
+    @staticmethod
+    def _choices(menu: QMenu, options, current: str, on_pick) -> None:
+        for value, name in options:
+            action = menu.addAction(name, lambda v=value: on_pick(v))
+            action.setCheckable(True)
+            action.setChecked(value == current)
+
     # --- действия ---
+    def _set_fade(self, mode: str) -> None:
+        self.core.store.set("widget_fade", mode)
+        self.core.widgetChanged.emit()
+
     def _repeat(self) -> None:
         if self.core.loop:
             self.core.toggle_loop(None, -1)
@@ -513,6 +614,10 @@ class DesktopWidget(Card):
 
     def _volume(self) -> None:
         self.popup.open(self.loud)
+
+    def enterEvent(self, event) -> None:
+        super().enterEvent(event)
+        self.core.get_volume()  # узнаётся не мгновенно: пусть будет готова к колесу мыши
 
     def wheelEvent(self, event) -> None:
         value = self.core.get_volume()

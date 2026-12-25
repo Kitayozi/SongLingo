@@ -437,7 +437,7 @@ class ModesTest(unittest.TestCase):
         self.assertEqual(self.core.volume.value, 0)
         bar.mute.click()
         self.assertEqual(self.core.volume.value, 40)
-        with mock.patch.object(self.core.volume, "get", lambda _s: None):
+        with mock.patch.object(self.core.volume, "get", lambda *_: None):
             bar.refresh()
             self.assertFalse(bar.slider.isEnabled())
         bar.refresh()

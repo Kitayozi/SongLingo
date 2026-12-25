@@ -42,7 +42,11 @@ def _player() -> str:
 
 
 def _volume() -> str:
+    import comtypes
     from pycaw.pycaw import AudioUtilities
+
+    from . import loud
+    comtypes.CoCreateInstance(loud.CUI_AUTOMATION, loud.IUIAutomation, comtypes.CLSCTX_INPROC_SERVER).condition(loud.UIA_CLASS, "x")
     return f"программ со звуком: {len(AudioUtilities.GetAllSessions())}"
 
 

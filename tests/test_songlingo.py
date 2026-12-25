@@ -13,7 +13,7 @@ from unittest import mock
 os.environ["SONGLINGO_HOME"] = tempfile.mkdtemp(prefix="songlingo-test-")  # словарь и модели человека не трогаем
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from songlingo import align, finder, langs, local, media, models, online, sound, text  # noqa: E402
+from songlingo import align, finder, langs, local, loud, media, models, online, sound, text  # noqa: E402
 from songlingo.core import Core  # noqa: E402
 from songlingo import VERSION  # noqa: E402
 from songlingo.desktop import SERVICE_KEYS, key_name  # noqa: E402
@@ -585,6 +585,95 @@ class SoundTest(unittest.TestCase):
                                       ("browser.exe", "Yandex.ABC", True), ("Spotify.exe", "SpotifyAB.SpotifyMusic_z!Spotify", True),
                                       ("chrome.exe", "ru.yandex.desktop.music", False), ("steam.exe", "Chrome", False)):
             self.assertEqual(sound.same_program(process, source), want, process)
+
+    def loudness(self, yandex=None, youtube=None, level=100):
+        """Громкость с поддельными плеерами: own — ползунок самого плеера, None — до него не дотянуться."""
+        class Mixer:
+            def get(self, _source):
+                return self.level
+
+            def set(self, _source, value):
+                self.level = max(0, min(100, value))
+
+        class Player:
+            def __init__(self, own):
+                self.own, self.open = own, own is not None
+
+            def read(self, *_):
+                return self.own if self.open else None
+
+            def write(self, _source, _title, value):
+                if self.open:
+                    self.own = value
+                return self.own if self.open else None
+        mixer = Mixer()
+        mixer.level = level
+        return loud.Loudness(mixer, Player(yandex), Player(youtube), threaded=False)
+
+    def test_volume_is_the_one_in_the_player(self):
+        for source, name in (("ru.yandex.desktop.music", "yandex"), ("Chrome", "youtube")):
+            volume = self.loudness(**{name: 28})
+            self.assertEqual(volume.get(source, "Song"), 28)
+            volume.set(source, 60, "Song")
+            self.assertEqual((getattr(volume, name).own, volume.mixer.level, volume.get(source, "Song")), (60, 100, 60))
+            volume.mixer.level = 50  # приглушён ещё и в микшере: слышно половину
+            self.assertEqual(volume.get(source, "Song"), 30)
+            volume.set(source, 40, "Song")
+            self.assertEqual((getattr(volume, name).own, volume.mixer.level), (40, 100))
+
+    def test_volume_when_the_slider_is_out_of_reach(self):
+        volume = self.loudness(youtube=40)
+        self.assertEqual(volume.get("Chrome", "Song"), 40)
+        volume.youtube.open = False  # браузер свернули
+        self.assertEqual(volume.get("Chrome", "Song"), 40)
+        volume.set("Chrome", 20, "Song")
+        self.assertEqual((volume.youtube.own, volume.mixer.level, volume.get("Chrome", "Song")), (40, 50, 20))
+        volume.set("Chrome", 90, "Song")
+        self.assertEqual((volume.mixer.level, volume.get("Chrome", "Song")), (100, 40))  # громче самого YouTube не сделать
+        volume.youtube.open = True
+        volume.set("Chrome", 90, "Song")
+        self.assertEqual((volume.youtube.own, volume.get("Chrome", "Song")), (90, 90))
+        volume.youtube.open = False
+        self.assertEqual(volume.get("Chrome", "Another"), 100)  # про другую страницу ничего не известно
+        self.assertEqual(self.loudness(level=70).get("Spotify.exe", "Song"), 70)
+        self.assertIsNone(self.loudness(level=None).get("Spotify.exe", "Song"))
+        self.assertEqual(self.loudness(level=None, yandex=28).get("ru.yandex.desktop.music", "Song"), 28)
+
+    def test_a_late_answer_does_not_make_it_twice_as_quiet(self):
+        volume = self.loudness(youtube=100)
+        volume.get("Chrome", "Song")
+        with mock.patch.object(volume.youtube, "write", lambda *_: None):
+            volume.set("Chrome", 60, "Song")
+        self.assertEqual((volume.mixer.level, volume.get("Chrome", "Song")), (60, 60))
+        volume.youtube.own = 60  # страница очнулась и выполнила просьбу
+        self.assertEqual((volume.get("Chrome", "Song"), volume.mixer.level), (60, 100))
+        volume.youtube.own = 30  # а это уже человек в самом YouTube
+        self.assertEqual((volume.get("Chrome", "Song"), volume.mixer.level), (30, 100))
+
+    def test_yandex_volume_from_its_own_records(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(loud, "YANDEX_STORE", Path(folder)):
+            slider = loud.YandexSlider()
+            self.assertIsNone(slider.read("", ""))
+            log = Path(folder) / "000003.log"
+            log.write_bytes(b'\0ymPlayerVolumeB\x01{"value":0.5,"expires":"x"}\0\1ymPlayerPrevVolume\1{"value":0.9}ymPlayerVolumeB\1{"value":0.2799999999999999}')
+            self.assertEqual(slider.read("", ""), 28)
+            log.write_bytes(b'ymPlayerVolumeB\1{"value":0}')
+            self.assertEqual(slider.read("", ""), 0)
+            (Path(folder) / "000005.log").write_bytes(b"\0")
+            os.utime(log, (1, 1))
+            self.assertEqual(slider.read("", ""), 0)  # начат новый файл, громкости в нём ещё нет
+
+    def test_youtube_is_looked_up_by_the_title(self):
+        slider = loud.YouTubeSlider()
+        slider._finder = mock.Mock()
+        found = slider._finder.element.return_value.find.return_value
+        found.get.return_value = 35.0
+        tabs = [(1, "Mail - Google Chrome"), (2, "Harbor  Song (Live) - YouTube - Google Chrome"), (3, "Harbor Song - Vimeo")]
+        with mock.patch.object(loud, "windows", lambda _s: tabs):
+            self.assertEqual((slider.read("Chrome", "Harbor Song (Live)"), slider._window), (35, 2))
+            self.assertIsNone(slider.read("Chrome", "Another Song"))
+            self.assertIsNone(slider.read("Chrome", ""))
+        slider._finder.element.assert_called_once()
 
     def test_silent_player_has_no_volume(self):
         volume = sound.Volume()

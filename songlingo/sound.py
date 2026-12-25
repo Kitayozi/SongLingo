@@ -1,6 +1,7 @@
 """Громкость плеера и перемешивание песен.
 
-Громкость меняем только у самого плеера, как в микшере Windows: остальные программы звучат как звучали.
+Громкость здесь — та, что в микшере Windows: только у плеера, остальные программы звучат как звучали.
+Собственные ползунки Яндекс Музыки и YouTube — в loud.py.
 Перемешивание Windows умеет не для всех плееров. Яндекс Музыка его не отдаёт, поэтому нажимаем кнопку
 в её окне через специальные возможности Windows: мышь не двигается, свёрнутое окно не разворачивается.
 """
@@ -35,7 +36,7 @@ def same_program(process: str, source: str) -> bool:
 
 
 class Volume:
-    """Громкость звучащего плеера. Вызывать из одного потока."""
+    """Громкость звучащего плеера в микшере Windows. Вызывать из одного потока."""
     REFRESH = 3.0  # как часто искать плеер заново, пока он не нашёлся: звук у него появляется не сразу
     KEEP = 15.0    # а нашёлся — проверяем реже: поиск занимает около 20 мс
 
@@ -77,11 +78,14 @@ class DemoVolume:
     def __init__(self):
         self.value = 70
 
-    def get(self, _source: str) -> int:
+    def get(self, _source: str, _title: str = "") -> int:
         return self.value
 
-    def set(self, _source: str, value: int) -> None:
+    def set(self, _source: str, value: int, _title: str = "") -> None:
         self.value = max(0, min(100, value))
+
+    def close(self) -> None:
+        pass
 
 
 # ---------- кнопка в окне Яндекс Музыки ----------
@@ -112,6 +116,8 @@ IAccessible._methods_ = [
     COMMETHOD([], HRESULT, "hit", (["in"], ctypes.c_long, "x"), (["in"], ctypes.c_long, "y"),
               (["out", "retval"], POINTER(auto.VARIANT), "child")),
     COMMETHOD([], HRESULT, "press", (["in"], auto.VARIANT, "child")),
+    COMMETHOD([], HRESULT, "put_name", (["in"], auto.VARIANT, "child"), (["in"], comtypes.BSTR, "name")),
+    COMMETHOD([], HRESULT, "put_value", (["in"], auto.VARIANT, "child"), (["in"], comtypes.BSTR, "value")),
 ]
 
 USER, OLEACC = ctypes.WinDLL("user32"), ctypes.WinDLL("oleacc")

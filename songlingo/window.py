@@ -8,7 +8,7 @@ import time
 import webbrowser
 from html import escape
 
-from PySide6.QtCore import QEasingCurve, QEvent, QPropertyAnimation, QRectF, QSize, Qt, QTimer
+from PySide6.QtCore import QEasingCurve, QEvent, QPropertyAnimation, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QCursor, QIcon, QPainter, QPen
 from PySide6.QtWidgets import (
     QAbstractButton, QButtonGroup, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget,
@@ -18,8 +18,9 @@ from PySide6.QtWidgets import (
 
 from . import VERSION, langs, online, style, text
 from .core import Core, Song
-from .desktop import SERVICE_KEYS, Hotkeys, PlayerButtons, VolumeBar, key_name, restyle, state_text
+from .desktop import FADES, SERVICE_KEYS, Hotkeys, PlayerButtons, VolumeBar, key_name, restyle, state_text
 from .models import PACKS, SPEECH
+from .place import SPOTS
 from .parts import (
     ElideLabel, FlowWords, IconButton, Page, SongWords, Toggle, WordCard, button, card_html, heading, label, panel,
 )
@@ -962,7 +963,87 @@ class KeyButton(QPushButton):
                 self._done()
 
 
+class Choice(QWidget):
+    """Несколько кнопок, из которых нажата одна."""
+
+    def __init__(self, options, value: str, on_pick):
+        super().__init__()
+        self.buttons = {}
+        row = QHBoxLayout(self)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(5)
+        for name, title in options:
+            b = self.buttons[name] = button(title, lambda n=name: self._pick(n, on_pick), chip=True)
+            b.setProperty("tight", True)
+            b.setCheckable(True)
+            row.addWidget(b)
+        self.show_value(value)
+
+    def _pick(self, name: str, on_pick) -> None:
+        self.show_value(name)
+        on_pick(name)
+
+    def show_value(self, value: str) -> None:
+        for name, b in self.buttons.items():
+            b.setChecked(name == value)
+
+
+class Spot(QAbstractButton):
+    """Одно место виджета на маленьком экране."""
+
+    def __init__(self, name: str, parent: QWidget):
+        super().__init__(parent)
+        self.setCheckable(True)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setToolTip(name)
+        self.setAccessibleName(name)
+        self.setFixedSize(44, 22)
+
+    def paintEvent(self, _event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        color = QColor(P.accent if self.isChecked() else P.muted)
+        color.setAlphaF(1 if self.isChecked() else .7 if self.underMouse() or self.hasFocus() else .3)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(color)
+        painter.drawRoundedRect(QRectF(self.rect()).adjusted(4, 5, -4, -5), 4, 4)
+
+    def enterEvent(self, event) -> None:
+        super().enterEvent(event)
+        self.update()
+
+    def leaveEvent(self, event) -> None:
+        super().leaveEvent(event)
+        self.update()
+
+
+class ScreenMap(QWidget):
+    """Маленький экран: нажми место, где должен стоять виджет."""
+
+    def __init__(self, on_pick):
+        super().__init__()
+        self.setFixedSize(190, 108)
+        self.spots = {}
+        for name, (x, y, title) in SPOTS.items():
+            s = self.spots[name] = Spot(title, self)
+            s.move(6 + round((190 - 12 - s.width()) * x), 6 + round((108 - 12 - s.height()) * y))
+            s.clicked.connect(lambda _=False, n=name: on_pick(n))
+
+    def show_value(self, value: str) -> None:
+        for name, s in self.spots.items():
+            s.setChecked(name == value)
+
+    def paintEvent(self, _event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(QPen(P.raised, 2))
+        painter.setBrush(P.bg)
+        painter.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 10, 10)
+
+
 class SettingsPage(Page):
+    placeChosen = Signal(str)
+
     def __init__(self, core: Core, hotkeys: Hotkeys):
         super().__init__(core)
         store = core.store
@@ -1000,6 +1081,22 @@ class SettingsPage(Page):
                    lambda on: self._set("widget_mode", "top" if on else "desktop", core.widgetChanged)))
         self._slider(widget_box, "Размер", "scale", 80, 150)
         self._slider(widget_box, "Непрозрачность", "opacity", 40, 100)
+        self.place = self._row(
+            widget_box, "Расположение", "С магнитом виджет сам встаёт ровно в ближайший угол или к середине края. "
+            "Свободно: где отпустишь. За край экрана он не уходит никогда",
+            Choice((("magnet", "Магнит"), ("free", "Свободно")), store.get("widget_place"),
+                   lambda v: self.placeChosen.emit("free" if v == "free" else self.core.store.get("widget_spot") or "br")))
+        self.map = self._row(widget_box, "Место на экране", "Нажми, куда поставить. Можно и просто перетащить виджет мышкой",
+                             ScreenMap(self.placeChosen.emit))
+        self.fades = self._row(
+            widget_box, "Когда мышь не на виджете", "Наведёшь мышку, и он снова виден. Невидимый не мешает нажимать на то, что под ним",
+            Choice(FADES, store.get("widget_fade"), lambda v: self._set("widget_fade", v, core.widgetChanged)))
+        self.after = self._slider(widget_box, "Затухает через", "fade_after", 1, 15, " с")
+        self.dim = self._slider(widget_box, "Насколько виден полупрозрачный", "fade_to", 15, 85, "%")
+        self.full = self._toggle(widget_box, "Затухает и развёрнутый", "Обычно затухает только свёрнутая полоска", "fade_full",
+                                 core.widgetChanged)
+        core.widgetChanged.connect(self._widget_rows)
+        self._widget_rows()
         box.addWidget(widget)
 
         keys, keys_box = panel()
@@ -1056,7 +1153,19 @@ class SettingsPage(Page):
         outer.setContentsMargins(0, 0, 0, 0)
         outer.addWidget(scroll)
 
+    def _widget_rows(self) -> None:
+        """Место и затухание меняют и из меню самого виджета."""
+        store = self.core.store
+        magnet, fade = store.get("widget_place") != "free", store.get("widget_fade")
+        self.place.show_value("magnet" if magnet else "free")
+        self.map.show_value(store.get("widget_spot") if magnet else "")
+        self.fades.show_value(fade)
+        self.after.setEnabled(fade != "off")
+        self.dim.setEnabled(fade == "dim")
+        self.full.setEnabled(fade != "off")
+
     def refresh(self) -> None:
+        self._widget_rows()
         for toggle, value in ((self.widget_toggle, self.core.store.get("widget")),
                               (self.top_toggle, self.core.store.get("widget_mode") == "top"),
                               (self.words_toggle, self.core.store.get("by_words"))):
@@ -1105,11 +1214,13 @@ class SettingsPage(Page):
         row = QHBoxLayout()
         texts = QVBoxLayout()
         texts.setSpacing(0)
+        texts.addStretch()  # рядом с высоким управлением подпись не разъезжается
         texts.addWidget(label(title, 14, 500))
         if note:
             hint = label(note, 13, muted=True, wrap=True)
             hint.setMinimumWidth(120)  # иначе в узком окне строка не переносится, а уезжает вбок
             texts.addWidget(hint)
+        texts.addStretch()
         row.addLayout(texts, 1)
         row.addWidget(control)
         box.addSpacing(4)
@@ -1121,13 +1232,25 @@ class SettingsPage(Page):
         return self._row(box, title, note,
                          Toggle(self.core.store.get(key), lambda on: self._set(key, on, signal)))
 
-    def _slider(self, box, title: str, key: str, low: int, high: int) -> None:
+    def _slider(self, box, title: str, key: str, low: int, high: int, unit: str = "") -> QSlider:
         slider = QSlider(Qt.Horizontal)
         slider.setRange(low, high)
         slider.setValue(self.core.store.get(key))
         slider.setFixedWidth(200)
         slider.valueChanged.connect(lambda v: self._set(key, v, self.core.styleChanged))
-        self._row(box, title, "", slider)
+        if not unit:
+            return self._row(box, title, "", slider)
+        both, value = QWidget(), label(f"{slider.value()}{unit}", 13, muted=True)
+        value.setFixedWidth(38)
+        value.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        slider.valueChanged.connect(lambda v: value.setText(f"{v}{unit}"))
+        row = QHBoxLayout(both)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.addWidget(value)
+        row.addWidget(slider)
+        self._row(box, title, "", both)
+        slider.setAccessibleName(title)
+        return slider
 
     def _by_words(self, on: bool) -> None:
         if on:

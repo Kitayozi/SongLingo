@@ -16,9 +16,10 @@ from . import langs, online, text
 from .clips import PAD, Catcher, Clips
 from .drills import Moment, best, moments
 from .finder import Finder
+from .loud import Loudness
 from .media import DemoMedia, Playback, SystemMedia, Track, is_yandex
 from .models import PACKS, Pack
-from .sound import DemoVolume, Volume, YandexShuffle
+from .sound import DemoVolume, YandexShuffle
 from .store import DAY, Store
 
 FROZEN = bool(getattr(sys, "frozen", False))  # собранный exe, а не исходники
@@ -161,7 +162,7 @@ class Core(QObject):
         self._looped = 0.0
         self.shuffle: bool | None = None  # включено ли перемешивание; None — неизвестно
         self._shuffling = False
-        self.volume = DemoVolume() if demo else Volume()
+        self.volume = DemoVolume() if demo else Loudness()
         self.newer = ""  # номер новой версии, если она вышла
         self.clips = Clips()
         self._catcher: Catcher | None = None
@@ -217,6 +218,7 @@ class Core(QObject):
 
     def shutdown(self) -> None:
         self._clock.stop()
+        self.volume.close()
         self.finder.wait()
         self.clips.stop()
         if self._catcher:
@@ -481,11 +483,11 @@ class Core(QObject):
 
     # --- громкость и перемешивание ---
     def get_volume(self) -> int | None:
-        return self.volume.get(self.track.source) if self.track else None
+        return self.volume.get(self.track.source, self.track.title) if self.track else None
 
     def set_volume(self, value: int) -> None:
         if self.track:
-            self.volume.set(self.track.source, value)
+            self.volume.set(self.track.source, value, self.track.title)
 
     def can_shuffle(self) -> bool:
         return bool(self.track) and (is_yandex(self.track.source) or self.playback.shuffle is not None)
