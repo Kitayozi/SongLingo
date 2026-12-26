@@ -93,6 +93,8 @@ class Song:
     start: float = 0.0       # с какой секунды ролика она звучит
     stage: str = ""          # чем программа занята, пока текста нет
     heard: bool = False      # строки записаны на слух
+    rough: bool = False      # время строк прикинуто по длине песни: настоящего нет
+    placed: bool = True      # известно, когда песня началась
     guide: list[float] | None = None  # таймкоды оригинала: годятся, когда известна хотя бы одна строка
     note: str = ""           # пояснение над текстом
     draft: bool = False      # строки пока от запасного переводчика
@@ -124,10 +126,20 @@ class Song:
         self.words = langs.song_words(self.lines, self.lang)
         self.sound = [langs.reading(s, self.lang) if s else "" for s in self.lines]
         self.offset = row["offset"]
+        self._place(self.duration or row["duration"])
         self.state = "ready" if self.lines else "missing"
 
+    def _place(self, duration: float) -> None:
+        """Нет таймкодов: прикинуть время строк, чтобы текст всё равно шёл в виджете.
+
+        Для английского кавера ждём, пока время найдёт слух: он точнее. По-русски слух не понимает.
+        """
+        self.rough = bool(not self.times and self.placed and duration > 30 and any(self.lines) and not (self.guide and self.lang == "en"))
+        if self.rough:
+            self.times = self.guide or text.spread(self.lines, duration)
+
     def data(self) -> dict:
-        times = None if self.guide else self.times  # подогнанное по кавером время для другой записи не годится
+        times = None if self.guide or self.rough else self.times  # подогнанное по кавером время для другой записи не годится
         return {"times": times, "lines": self.lines, "lang": self.lang, "guide": self.guide, "note": self.note,
                 "title_ru": self.title_ru, "ru": None if self.draft else self.ru,
                 "words_ru": {} if self.words_draft else self.words_ru}
@@ -315,7 +327,7 @@ class Core(QObject):
         None — строка уже звучит, слов больше не будет или время строк неизвестно.
         """
         song = self.song
-        if not song or song.state != "ready" or not song.times:
+        if not song or song.state != "ready" or not song.times or song.rough:
             return None
         at = self.playback.now() - song.start + song.offset + EARLY
         line = text.line_at(song.times, at)
@@ -378,7 +390,7 @@ class Core(QObject):
         song, playback = self.song, self.playback
         if time.monotonic() < self._voice:
             return None  # диктор говорит поверх песни
-        if not song or not playback.playing or song.state != "ready" or not song.times or song.guide or song.heard or not song.foreign:
+        if not song or not playback.playing or song.state != "ready" or not song.times or song.rough or song.guide or song.heard or not song.foreign:
             return None
         if playback.rate != 1:
             return None
@@ -401,7 +413,7 @@ class Core(QObject):
         if self.clips.has(moment.key, moment.line):
             return "clip"
         song = self.song
-        live = song and song.key == moment.key and song.times and moment.begin is not None and self.playback.can_seek
+        live = song and song.key == moment.key and song.times and not song.rough and moment.begin is not None and self.playback.can_seek
         return "live" if live else "voice"
 
     def play_moment(self, moment: Moment, slow: bool = False) -> str:
@@ -615,7 +627,7 @@ class Core(QObject):
             self._loaded(song, lyrics)
             return
         if lyrics and lyrics["times"] and lyrics["times"] != song.times and not song.guide:
-            song.times, song.offset = lyrics["times"], 0.0
+            song.times, song.offset, song.rough = lyrics["times"], 0.0, False
             self.store.set_offset(song.key, 0.0)
         self.store.save_song(song.key, song.artist, song.title, song.duration, song.data())
         self.songChanged.emit()
@@ -652,6 +664,7 @@ class Core(QObject):
                     known_start = bool(self.finder.tracks)
                     if not known_start or abs(lyrics["duration"] - song.duration) > 8:
                         lyrics["guide"], lyrics["times"] = lyrics["times"], None  # когда она началась, неизвестно
+                        song.placed = False
                     song.key = Track(lyrics["title"], lyrics["artist"]).key
                     song.offset = 0.0
                     self.finder.rename(lyrics["artist"], lyrics["title"])

@@ -469,9 +469,13 @@ class LyricsPage(Page):
             said = "Записано на слух: возможны ошибки, неразборчивое пропускается. Строки появляются через несколько секунд."
         elif song and song.guide:
             said = song.note or "Неизвестно, когда песня началась."
-            if not song.times:
+            if song.rough:
+                said += " Время строк примерное: наведи на строку, которая звучит, и нажми на прицел."
+            elif not song.times:
                 said += (" Слушаю, чтобы найти нужную строку." if self.core.finder.words_on() else
                          " Наведи на строку, которая звучит, и нажми на прицел.")
+        elif song and song.rough:
+            said = "Точного времени строк у этой песни нет, поэтому оно примерное. Наведи на строку, которая звучит, и нажми на прицел: текст подвинется."
         pack = self.core.pack_for(song)
         silent = bool(song and song.foreign and song.waiting and not any(song.ru))
         if silent:
@@ -537,7 +541,7 @@ class LyricsPage(Page):
                 self._built = None
                 self.refresh()
             else:
-                self.message.setText("Не нашлось. Попробуй по-английски: исполнитель – песня.")
+                self.message.setText("Не нашлось. Попробуй так: исполнитель – песня, как они пишутся в плеере.")
         self.core.find_song(song, query, done)
 
     def _action(self) -> None:

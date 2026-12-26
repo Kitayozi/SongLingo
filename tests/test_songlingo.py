@@ -14,7 +14,7 @@ os.environ["SONGLINGO_HOME"] = tempfile.mkdtemp(prefix="songlingo-test-")  # с�
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from songlingo import align, finder, langs, local, loud, media, models, online, sound, text  # noqa: E402
-from songlingo.core import Core  # noqa: E402
+from songlingo.core import Core, Song  # noqa: E402
 from songlingo import VERSION  # noqa: E402
 from songlingo.desktop import SERVICE_KEYS, key_name  # noqa: E402
 from songlingo.store import Store, next_review  # noqa: E402
@@ -229,7 +229,6 @@ class FakeCore:
     """Core без окон, сети и базы — ровно то, чем пользуется Finder."""
 
     def __init__(self, tracks=(), by_words=False):
-        from songlingo.core import Song
         self.Song, self.listed = Song, list(tracks)
         self.store = SimpleNamespace(get={"by_sound": True, "by_words": by_words}.get, set=lambda *_: None)
         self.playback = SimpleNamespace(now=lambda: self.at, playing=True, can_seek=True)
@@ -577,6 +576,47 @@ class LanguageTest(unittest.TestCase):
         with mock.patch.object(online, "_translate_block", fake):
             out = online.translate_lines(["너와 함께", "Dance with me", "", "Привет"], "ko")
         self.assertEqual((asked, out), (["ko", "en"], ["ru 너와 함께", "ru Dance with me", "", ""]))
+
+
+class RoughTimeTest(unittest.TestCase):
+    """Текст есть, а времени строк нет: прикидываем его по длине песни."""
+    LINES = ["Бумажные фонарики плывут над гаванью", "Я шепчу", "", "Сегодня светится чуть ярче"]
+
+    def song(self, times=None, lang="ru", **fields):
+        song = Song("k", "A", "B", 200.0)
+        for name, value in fields.items():
+            setattr(song, name, value)
+        song.fill({"artist": "A", "title": "B", "offset": 1.5, "duration": 190.0,
+                   "lyrics": {"lines": self.LINES, "times": times, "lang": lang, "guide": fields.get("guide")}})
+        return song
+
+    def test_spread(self):
+        times = text.spread(self.LINES, 200.0)
+        self.assertEqual(times, sorted(times))
+        self.assertGreater(times[1] - times[0], times[2] - times[1])  # длинная строка звучит дольше
+        self.assertTrue(5 < times[0] < 20 and times[-1] < 195)
+        self.assertEqual(times[2], times[3])  # пустая строка — граница куплета, а не проигрыш
+        self.assertEqual((text.spread([], 100), text.spread([""], 100)), ([], [4.0]))
+
+    def test_only_when_there_is_no_real_time(self):
+        rough = self.song()
+        self.assertEqual((rough.rough, len(rough.times), rough.offset), (True, 4, 1.5))
+        self.assertIsNone(rough.data()["times"])  # в базу догадка не попадает
+        exact = self.song([1.0, 2.0, 3.0, 4.0])
+        self.assertEqual((exact.rough, exact.data()["times"]), (False, [1.0, 2.0, 3.0, 4.0]))
+        self.assertIsNone(self.song(placed=False).times)  # неизвестно, когда песня началась
+        self.assertIsNone(self.song(duration=0.5).times)
+
+    def test_cover_in_russian_goes_by_the_original(self):
+        guide = [1.0, 9.0, 12.0, 15.0]
+        self.assertEqual(self.song(guide=guide).times, guide)
+        self.assertIsNone(self.song(guide=guide, lang="en").times)  # здесь время точнее найдёт слух
+
+    def test_original_in_russian_is_not_thrown_away(self):
+        words = "[00:01.00] " + " ".join("бумажные фонарики плывут над тихой гаванью я шепчу твоё имя ночному приливу и жду рассвета до утра".split())
+        found = [{"trackName": "Прилив", "artistName": name, "syncedLyrics": words, "duration": 100} for name in ("Один", "Два", "Три")]
+        with mock.patch.object(online, "_search", return_value=found):
+            self.assertEqual(online.original_lyrics("Прилив", [])["guide"], [1.0])
 
 
 class SoundTest(unittest.TestCase):

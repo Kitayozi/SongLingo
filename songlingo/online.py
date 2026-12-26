@@ -254,7 +254,7 @@ def original_lyrics(title: str, heard: list[str]) -> dict | None:
     best = max(group, key=lambda g: (bool(g[0].get("syncedLyrics")),
                                      names.count(text.plain(text.first_artist(g[0]["artistName"])))))[0]
     lyrics = _lyrics(best, best["artistName"], title)
-    if not lyrics or not lyrics["english"]:
+    if not lyrics:
         return None
     lyrics["guide"], lyrics["times"] = lyrics["times"], None
     lyrics["note"] = f"Это текст оригинала ({lyrics.pop('artist')}): у этой версии слова могут немного отличаться."

@@ -49,10 +49,10 @@ def make_song(kind: str) -> Song | None:
     if kind in ("loading", "missing", "error"):
         song.state = kind
         return song
-    code = kind if kind in TEXTS else "en"
+    code = kind if kind in TEXTS else "ru" if kind.startswith("ru") else "en"
     lines = TEXTS[code] if kind != "huge" else ["A line that never wants to end and keeps on going over the harbor " * 3] * 60
     row = {"artist": song.artist, "title": song.title, "offset": 0.0, "duration": 200.0, "lyrics": {
-        "lines": lines, "times": None if kind == "untimed" else [i * 4.0 for i in range(len(lines))], "lang": code,
+        "lines": lines, "times": None if kind.endswith("untimed") else [i * 4.0 for i in range(len(lines))], "lang": code,
         "ru": None if kind == "waiting" else ["Перевод этой строки на русский язык" if s and code != "ru" else "" for s in lines]}}
     song.fill(row)
     song.words_ru = {} if kind == "waiting" else {w: "перевод" for w in song.words}
@@ -61,7 +61,7 @@ def make_song(kind: str) -> Song | None:
     return song
 
 
-KINDS = (*TEXTS, "none", "loading", "missing", "error", "waiting", "untimed", "heard", "mix", "huge")
+KINDS = (*TEXTS, "none", "loading", "missing", "error", "waiting", "untimed", "ru untimed", "heard", "mix", "huge")
 
 
 class ModesTest(unittest.TestCase):
@@ -170,6 +170,33 @@ class ModesTest(unittest.TestCase):
                     self.check(widget, f"widget {kind} {scale} {compact}")
         self.core.store.set("widget", False)
         self.core.store.set("scale", 100)
+        self.core.widgetChanged.emit()
+
+    def test_russian_song_is_simply_shown(self):
+        """Переводить нечего, но сам текст идёт в виджете и в окне, даже если времени строк в базе нет."""
+        widget, window = self.app.widget, self.window
+        window.open_page("now")
+        self.core.store.set("widget", True)
+        for compact in (False, True):
+            self.core.store.set("widget_compact", compact)
+            self.core.widgetChanged.emit()
+            for kind in ("ru", "ru untimed"):
+                for view in ("text", "focus", "gaps"):
+                    self.show(kind, view)
+                    song = self.core.song
+                    for index in (0, 1, 3):
+                        self.core.playback = Playback(song.times[index] + 0.5, False, 1.0, True, time.monotonic())
+                        self.core.refresh_line()
+                        self.check(widget, f"widget {kind} {compact} {index}")
+                        said = widget.title._full if compact else " ".join(shown for shown, _ in widget.verse.line._words)
+                        self.assertEqual(said, TEXTS["ru"][index])
+                        self.assertEqual(self.core.line, index)
+                    self.assertTrue(window.lyrics.isVisible())
+                    self.assertFalse(window.lyrics.side.isVisible() or window.lyrics.message.isVisible())
+                    self.assertEqual(window.lyrics.hint.isVisible(), kind == "ru untimed")
+                    self.check(window, f"window {kind} {view}")
+        self.core.store.set("widget", False)
+        self.core.store.set("widget_compact", False)
         self.core.widgetChanged.emit()
 
     def play(self, at: float, playing: bool = False):

@@ -303,14 +303,14 @@ class Finder:
         """Подогнать текст оригинала под услышанное."""
         if not self._fit or self._fit[0] is not song:
             self._fit = song, Aligner(song.lines, song.guide, song.offset)
-        fit, fresh = self._fit[1], song.times is None
+        fit, fresh = self._fit[1], song.times is None or song.rough
         if not fresh and abs(fit.offset - song.offset) > 0.01:
             fit.forget(song.offset)  # человек сам подвинул текст
         moved = fit.hear([(at - song.start, line) for at, line in heard])
         if not fit.fitted:
             return
         if moved or fresh:
-            song.times, song.offset = song.guide, fit.offset
+            song.times, song.offset, song.rough = song.guide, fit.offset, False
         else:  # совпало снова; но ремиксы вырезают куски, поэтому скоро сверимся ещё раз
             self._rest = time.monotonic() + 6
         if fresh:

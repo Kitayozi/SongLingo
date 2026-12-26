@@ -264,7 +264,7 @@ class MomentTest(unittest.TestCase):
         self.core.background = lambda *_a, **_k: None
         self.core.track = Track("Paper Lanterns", "Band", "", 60.0, b"", "demo")
         self.song = SimpleNamespace(key="song", name="A — B", times=TIMES, lines=LINES, lang="en", start=0.0, offset=0.5, state="ready",
-                                    guide=False, heard=False, foreign=True)
+                                    guide=False, heard=False, foreign=True, rough=False)
         self.core.song = self.song
         self.moment = drills.Moment("song", "A — B", 2, LINES[2], "", 8.0, 12.0)
         self.core.playback = Playback(33.0, True, 1.0, True, time.monotonic())
@@ -331,7 +331,7 @@ class MomentTest(unittest.TestCase):
         self.core._voice = time.monotonic() + 5
         self.assertIsNone(self.core._to_catch())
         self.core._voice = 0
-        for name, value in (("heard", True), ("guide", True), ("times", None), ("foreign", False)):
+        for name, value in (("heard", True), ("guide", True), ("rough", True), ("times", None), ("foreign", False)):
             with mock.patch.object(self.song, name, value):
                 self.assertIsNone(self.core._to_catch(), name)
 

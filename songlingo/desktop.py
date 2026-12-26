@@ -403,7 +403,8 @@ class DesktopWidget(Card):
         elif not song.lines[index]:
             self._text("♪", song.ru[silence[2]] if silence else "")
         else:
-            self._text(song.lines[index], song.ru[index] or ("Перевод появится чуть позже…" if song.waiting and song.foreign else ""),
+            below = "Перевод появится чуть позже…" if song.waiting and song.foreign else "Время строк примерное" if song.rough and not song.foreign else ""
+            self._text(song.lines[index], song.ru[index] or below,
                        song.sound[index] if self.core.store.get("show_sound") else "", song.lang)
         on_line = 0 <= index and bool(song.lines[index])
         self.save.setEnabled(on_line)
@@ -439,7 +440,7 @@ class DesktopWidget(Card):
         self._swap(False)
         if self.core.store.get("widget_compact"):  # в полоске на месте названия — сама строка
             self.title.set_text(line or (self.core.song.title if self.core.song else "SongLingo"))
-            self.artist.set_text(ru)
+            self.artist.set_text(ru or (self.core.song.name if line and self.core.song else ""))
         else:
             self.verse.show_text(line, ru, sound, self.core.store.known(), lang)
 
